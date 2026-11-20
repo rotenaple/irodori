@@ -5,12 +5,7 @@ export interface ColorRGB {
   b: number;
 }
 
-export interface ColorHSL {
-  h: number;
-  s: number;
-  l: number;
-}
-
+/** The whole image uses exactly one recolouring method. */
 export type RecolorMode = 'palette' | 'tint';
 
 export interface PaletteColor extends ColorRGB {
@@ -43,6 +38,12 @@ export interface Supergroup {
   tint?: TintSettings; // The master tint for this supergroup (optional)
 }
 
+export interface DraggedItem {
+  type: 'color' | 'group';
+  colorHex?: string;
+  groupId: string;
+}
+
 export interface PixelArtConfig {
   enabled: boolean;
   pixelWidth: number;
@@ -63,10 +64,13 @@ export interface TintSettings {
   hueForce: number;      // How strongly to apply hue shift (0-100, 100 = full)
   saturationForce: number; // How strongly to apply saturation shift (0-100, 100 = full)
   lightnessForce: number;  // How strongly to apply lightness shift (0-100, 100 = full)
+  /** Allow greys/whites to receive hue and saturation. Default: true. */
+  includeAchromatic?: boolean;
 }
 
 export type WorkerMessage = {
   type: 'process';
+  jobId: number;
   imageBitmap: ImageBitmap;
   parameters: {
     upscaleFactor: number | 'NS';
@@ -77,22 +81,56 @@ export type WorkerMessage = {
     disableScaling: boolean;
     palette: PaletteColor[];
     colorGroups?: ColorGroup[];
-    enabledGroups: string[];
-    selectedInGroup: Record<string, string>;
+    /** Group ids that are disabled and should keep their original pixels. */
+    disabledGroups?: string[];
     smoothingLevels: number;
     vertexInertia: number;
     alphaSmoothness: number;
     preserveTransparency: boolean;
+    hasTransparency?: boolean;
     pixelArtConfig?: PixelArtConfig;
     recolorMode?: RecolorMode;        // 'palette' (default) or 'tint'
     tintOverrides?: Record<string, TintSettings>;  // For tint mode: group ID -> tint settings
   };
-  svgContent?: string;
 };
+
+export interface CompressionReport {
+  targetBytes?: number;
+  sizeBytes: number;
+  targetMet: boolean;
+}
 
 export type WorkerResponse = {
   type: 'complete' | 'progress';
+  jobId: number;
   result?: Blob;
+  compression?: CompressionReport;
+  progress?: number;
+  error?: string;
+};
+
+export interface AnalysisWorkerMessage {
+  type: 'analyze';
+  jobId: number;
+  imageBitmap: ImageBitmap;
+  distanceThreshold: number;
+  extractColors: boolean;
+}
+
+export interface AnalysisWorkerResult {
+  groups: ColorGroup[];
+  allGroups: ColorGroup[];
+  totalSamples: number;
+  width: number;
+  height: number;
+  hasTransparency: boolean;
+  includedColors: boolean;
+}
+
+export type AnalysisWorkerResponse = {
+  type: 'complete' | 'progress' | 'error';
+  jobId: number;
+  result?: AnalysisWorkerResult;
   progress?: number;
   error?: string;
 };

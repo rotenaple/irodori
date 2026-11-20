@@ -1,6 +1,12 @@
-import React, { useState, useRef, useEffect, useCallback, useLayoutEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useLayoutEffect, useMemo } from 'react';
 import { formatSize } from '../utils/formatUtils';
-import { rgbToHex, hexToRgb } from '../utils/colorUtils';
+import { hexToRgb, hslToRgb, rgbToHsl } from '../utils/colorUtils';
+import {
+  buildHighlightMasks,
+  createPixelHexReader,
+  rgbaKey,
+  type HighlightMasks,
+} from '../utils/highlightMasks';
 import { ColorGroup, PixelArtConfig } from '../types';
 
 interface ImageWorkspaceProps {
@@ -45,16 +51,18 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     sourceHeight: number
   } | null>(null);
 
-  const processedCanvasRef = useRef<HTMLCanvasElement>(null);
-
   // Ref for the outer flexible container
   const parentRef = useRef<HTMLDivElement>(null);
   // Ref for the tight wrapper around the image
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // CACHE: Store the raw pixel data
-  const cachedSourceDataRef = useRef<Uint32Array | null>(null);
-  const cachedDimensionsRef = useRef<{ w: number, h: number } | null>(null);
+  // Cached source pixels used by the highlight overlay and magnifier. These
+  // live in state rather than refs so the overlay re-renders when a new image
+  // is decoded. Keeping them in memory removes per-frame getImageData calls.
+  const [sourceData, setSourceData] = useState<Uint32Array | null>(null);
+  const [sourceDimensions, setSourceDimensions] = useState<{ w: number, h: number } | null>(null);
+  const [processedData, setProcessedData] = useState<Uint32Array | null>(null);
+  const [processedDimensions, setProcessedDimensions] = useState<{ w: number, h: number } | null>(null);
 
   const targetPosRef = useRef<{ x: number, y: number } | null>(null);
   const currentPosRef = useRef<{ x: number, y: number } | null>(null);
@@ -63,24 +71,32 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const [layoutDims, setLayoutDims] = useState<{ width: number, height: number } | null>(null);
   const [activeImageDims, setActiveImageDims] = useState<{ width: number, height: number } | null>(null);
 
-  // 1. Load Processed Image
+  // 1. Load Processed Image and cache its pixels for the magnifier.
   useEffect(() => {
-    if (processedImage && processedCanvasRef.current) {
-      const img = new Image();
-      img.src = processedImage;
-      img.onload = () => {
-        const canvas = processedCanvasRef.current;
-        if (canvas) {
-          canvas.width = img.width;
-          canvas.height = img.height;
-          canvas.getContext('2d')?.drawImage(img, 0, 0);
-
-          if (activeTab === 'processed') {
-            setActiveImageDims({ width: img.width, height: img.height });
-          }
-        }
-      };
+    if (!processedImage) {
+      setProcessedData(null);
+      setProcessedDimensions(null);
+      return;
     }
+
+    const img = new Image();
+    img.src = processedImage;
+    img.onload = () => {
+      const offCanvas = document.createElement('canvas');
+      offCanvas.width = img.width;
+      offCanvas.height = img.height;
+      const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
+      if (ctx) {
+        ctx.drawImage(img, 0, 0);
+        const imageData = ctx.getImageData(0, 0, img.width, img.height);
+        setProcessedData(new Uint32Array(imageData.data.buffer));
+        setProcessedDimensions({ w: img.width, h: img.height });
+      }
+
+      if (activeTab === 'processed') {
+        setActiveImageDims({ width: img.width, height: img.height });
+      }
+    };
   }, [processedImage, activeTab]);
 
   // 2. Track Original Image Dims & Cache Data
@@ -99,24 +115,40 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
         setActiveImageDims({ width: w, height: h });
 
-        if (!isSvg) {
-          const offCanvas = document.createElement('canvas');
-          offCanvas.width = w;
-          offCanvas.height = h;
-          const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(img, 0, 0);
-            const imageData = ctx.getImageData(0, 0, w, h);
-            // Store as Uint32 for fast copying
-            cachedSourceDataRef.current = new Uint32Array(imageData.data.buffer);
-            cachedDimensionsRef.current = { w, h };
-          }
+        const offCanvas = document.createElement('canvas');
+        offCanvas.width = w;
+        offCanvas.height = h;
+        const ctx = offCanvas.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, w, h);
+          const imageData = ctx.getImageData(0, 0, w, h);
+          // Store as Uint32 for fast copying and O(1) magnifier reads.
+          setSourceData(new Uint32Array(imageData.data.buffer));
+          setSourceDimensions({ w, h });
         }
       };
     } else {
-      cachedSourceDataRef.current = null;
+      setSourceData(null);
+      setSourceDimensions(null);
     }
   }, [image, activeTab, isSvg]);
+
+  // Precompute group masks once per image/group change. Hovering then only
+  // walks the matching pixel indices instead of scanning the full image.
+  const highlightMasks = useMemo(
+    () => (sourceData && !isSvg ? buildHighlightMasks(sourceData, colorGroups) : null),
+    [sourceData, colorGroups, isSvg]
+  );
+
+  const sourcePixelHex = useMemo(
+    () => (sourceData ? createPixelHexReader(sourceData) : null),
+    [sourceData]
+  );
+
+  const processedPixelHex = useMemo(
+    () => (processedData ? createPixelHexReader(processedData) : null),
+    [processedData]
+  );
 
   // 3. Layout Logic
   useLayoutEffect(() => {
@@ -179,15 +211,16 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     screenX: number,
     screenY: number,
     container: HTMLDivElement,
-    sourceCanvas: HTMLCanvasElement
+    sourceWidth: number,
+    sourceHeight: number,
+    readPixel: (index: number) => string
   }) => {
-    const { screenX, screenY, container, sourceCanvas } = params;
+    const { screenX, screenY, container, sourceWidth: sw, sourceHeight: sh, readPixel } = params;
+    if (sw <= 0 || sh <= 0) return null;
 
     const rect = container.getBoundingClientRect();
     const cw = rect.width;
     const ch = rect.height;
-    const sw = sourceCanvas.width;
-    const sh = sourceCanvas.height;
 
     const scale = Math.min(cw / sw, ch / sh);
     const dw = sw * scale;
@@ -202,15 +235,11 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     const py = Math.floor(relMouseY / scale);
 
     if (px >= 0 && px < sw && py >= 0 && py < sh) {
-      let currentHex = '';
-      const pixel = sourceCanvas.getContext('2d', { willReadFrequently: true })?.getImageData(px, py, 1, 1).data;
-      if (pixel) currentHex = rgbToHex(pixel[0], pixel[1], pixel[2]);
-
       return {
         screenX,
         screenY,
         locked: false,
-        hex: currentHex,
+        hex: readPixel(py * sw + px),
         px,
         py,
         sourceWidth: sw,
@@ -243,14 +272,17 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     }
 
     const container = containerRef.current;
-    const sourceCanvas = activeTab === 'original' ? canvasRef.current : processedCanvasRef.current;
+    const readPixel = activeTab === 'original' ? sourcePixelHex : processedPixelHex;
+    const dimensions = activeTab === 'original' ? sourceDimensions : processedDimensions;
 
-    if (container && sourceCanvas) {
+    if (container && readPixel && dimensions) {
       const newState = updateMagnifierState({
         screenX: current.x,
         screenY: current.y,
         container,
-        sourceCanvas
+        sourceWidth: dimensions.w,
+        sourceHeight: dimensions.h,
+        readPixel,
       });
 
       setMagnifierPos(prev => {
@@ -264,7 +296,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     } else {
       rafRef.current = null;
     }
-  }, [activeTab, canvasRef, updateMagnifierState]);
+  }, [activeTab, sourcePixelHex, processedPixelHex, sourceDimensions, processedDimensions, updateMagnifierState]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
     if (magnifierPos?.locked) return;
@@ -320,22 +352,22 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     return { top, left };
   })();
 
-  const isHighlighActive = (hoveredColor || hoveredGroupId || mobileViewTarget) && activeTab === 'original' && !isSvg;
+  const isHighlightActive = (hoveredColor || hoveredGroupId || mobileViewTarget) && activeTab === 'original' && !isSvg;
 
   return (
-    <div className="flex flex-col gap-2 md:gap-1.5 w-full h-auto md:h-full min-h-0">
-      <div className="flex items-center justify-between px-1 pt-1 pb-2 md:pb-1.5 border-b border-[#333]/5">
-        <div className="flex bg-[#EBEBEB] p-1 rounded-xl gap-1">
+    <div className="flex flex-col gap-control md:gap-1.5 w-full h-auto md:h-full min-h-0">
+      <div className="flex items-center justify-between px-1 pt-1 pb-2 md:pb-1.5 border-b border-ink/5">
+        <div className="flex bg-panel p-1 rounded-xl gap-tight">
           <button
             onClick={() => setActiveTab('original')}
-            className={`px-3 md:px-4 py-1.5 rounded-lg text-xs font-bold uppercase transition-all ${activeTab === 'original' ? 'bg-white text-[#333] shadow-sm' : 'text-[#333] hover:bg-black/5'}`}
+            className={`px-3 md:px-4 py-1.5 rounded-lg text-xs font-bold uppercase transition-all ${activeTab === 'original' ? 'bg-white text-ink shadow-sm' : 'text-ink hover:bg-black/5'}`}
           >
             Original
           </button>
           <button
             onClick={() => setActiveTab('processed')}
             disabled={!processedImage}
-            className={`px-3 md:px-4 py-1.5 rounded-lg text-xs font-bold uppercase transition-all ${activeTab === 'processed' ? 'bg-white text-[#333] shadow-sm' : 'text-[#333] hover:bg-black/5 disabled:opacity-30'}`}
+            className={`px-3 md:px-4 py-1.5 rounded-lg text-xs font-bold uppercase transition-all ${activeTab === 'processed' ? 'bg-white text-ink shadow-sm' : 'text-ink hover:bg-black/5 disabled:opacity-30'}`}
           >
             Processed
           </button>
@@ -343,13 +375,13 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
         <div className="flex items-center gap-3">
           <div className="text-right font-mono text-xs leading-tight">
-            <div className="text-slate-400 font-bold tracking-tight mb-0.5 text-[10px]">FILE SIZE</div>
-            <div className="flex items-center justify-end gap-2">
+            <div className="text-slate-400 font-bold tracking-tight mb-0.5 text-2xs">FILE SIZE</div>
+            <div className="flex items-center justify-end gap-control">
               <span className="font-semibold">{formatSize(originalSize)}</span>
               {processedSize > 0 && (
                 <>
-                  <i className="fa-solid fa-arrow-right text-xs text-[#33569a]"></i>
-                  <span className="text-[#33569a] font-bold">{formatSize(processedSize)}</span>
+                  <i className="fa-solid fa-arrow-right text-xs text-accent"></i>
+                  <span className="text-accent font-bold">{formatSize(processedSize)}</span>
                 </>
               )}
             </div>
@@ -404,11 +436,12 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               )}
 
               {/* Layer 2: Highlight Overlay (Handles dynamic color contrast) */}
-              {isHighlighActive && cachedSourceDataRef.current && (
+              {isHighlightActive && sourceData && highlightMasks && (
                 <HighlightOverlay
-                  sourceData={cachedSourceDataRef.current}
-                  width={cachedDimensionsRef.current?.w || 0}
-                  height={cachedDimensionsRef.current?.h || 0}
+                  sourceData={sourceData}
+                  masks={highlightMasks}
+                  width={sourceDimensions?.w || 0}
+                  height={sourceDimensions?.h || 0}
                   hoveredColor={hoveredColor}
                   hoveredGroupId={hoveredGroupId}
                   colorGroups={colorGroups}
@@ -439,7 +472,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               {mobileViewTarget && (
                 <button
                   onClick={onClearMobileView}
-                  className="md:hidden absolute top-4 right-4 z-[60] bg-white/80 backdrop-blur-sm shadow-xl border border-black/10 text-black px-3 py-1.5 rounded-full font-bold text-[10px] uppercase tracking-wider flex items-center gap-2 hover:bg-black hover:text-white transition-all active:scale-95 animate-in fade-in zoom-in duration-200"
+                  className="md:hidden absolute top-4 right-4 z-[60] bg-white/80 backdrop-blur-sm shadow-xl border border-black/10 text-black px-3 py-1.5 rounded-full font-bold text-2xs uppercase tracking-wider flex items-center gap-control hover:bg-black hover:text-white transition-all active:scale-95 animate-in"
                 >
                   <i className="fa-solid fa-eye-slash"></i>
                   <span>Clear</span>
@@ -449,7 +482,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
             {magnifierPos && magnifierCoords && (
               <div
-                className={`pointer-events-auto border-4 border-white rounded-full shadow-2xl overflow-hidden bg-white transition-all ${magnifierPos.locked ? 'ring-4 ring-[#33569a] scale-105' : ''}`}
+                className={`pointer-events-auto border-4 border-white rounded-full shadow-2xl overflow-hidden bg-white transition-all ${magnifierPos.locked ? 'ring-4 ring-accent scale-105' : ''}`}
                 style={{
                   position: 'fixed',
                   top: `${magnifierCoords.top}px`,
@@ -474,23 +507,23 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                 }} />
 
                 <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                  <div className="border-2 border-[#33569a] rounded-none shadow-[0_0_0_999px_rgba(255,255,255,0.1)]" style={{ width: `${VISUAL_PIXEL_SIZE}px`, height: `${VISUAL_PIXEL_SIZE}px` }} />
+                  <div className="border-2 border-accent rounded-none shadow-[0_0_0_999px_rgba(255,255,255,0.1)]" style={{ width: `${VISUAL_PIXEL_SIZE}px`, height: `${VISUAL_PIXEL_SIZE}px` }} />
                 </div>
 
                 {magnifierPos.locked && (
                   <>
                     <button
                       onClick={(e: React.MouseEvent) => { e.stopPropagation(); setMagnifierPos(null); }}
-                      className="absolute top-3 right-1/2 translate-x-1/2 w-8 h-8 bg-[#333] text-white rounded-full flex items-center justify-center shadow-lg active:scale-90 transition-transform"
+                      className="absolute top-3 right-1/2 translate-x-1/2 w-8 h-8 bg-ink text-white rounded-full flex items-center justify-center shadow-lg active:scale-90 transition-transform"
                     >
                       <i className="fa-solid fa-xmark text-sm"></i>
                     </button>
-                    <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-2 bg-white/90 backdrop-blur-md px-4 py-2 rounded-full border border-black/10 shadow-xl">
+                    <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-control bg-white/90 backdrop-blur-md px-4 py-2 rounded-full border border-black/10 shadow-xl">
                       <div className="w-4 h-4 rounded-full border border-black/10 shadow-inner" style={{ backgroundColor: magnifierPos.hex }} />
-                      <span className="text-sm font-bold font-mono text-[#333]">{magnifierPos.hex.toUpperCase()}</span>
+                      <span className="text-sm font-bold font-mono text-ink">{magnifierPos.hex.toUpperCase()}</span>
                       <button
                         onClick={(e: React.MouseEvent) => { e.stopPropagation(); handleAdd(); }}
-                        className="ml-1 text-[#33569a] hover:opacity-70 transition-opacity"
+                        className="ml-1 text-accent hover:opacity-70 transition-opacity"
                         title="Sample"
                       >
                         <i className="fa-solid fa-plus-circle text-lg"></i>
@@ -503,7 +536,6 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
           </div>
         )}
       </div>
-      <canvas ref={processedCanvasRef} className="hidden" />
     </div>
   );
 };
@@ -511,6 +543,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 // --- OPTIMIZED OVERLAY COMPONENT ---
 interface HighlightOverlayProps {
   sourceData: Uint32Array;
+  masks: HighlightMasks;
   width: number;
   height: number;
   hoveredColor: string | null;
@@ -520,158 +553,120 @@ interface HighlightOverlayProps {
 }
 
 const HighlightOverlay: React.FC<HighlightOverlayProps> = ({
-  sourceData, width, height, hoveredColor, hoveredGroupId, colorGroups, mobileViewTarget
+  sourceData, masks, width, height, hoveredColor, hoveredGroupId, colorGroups, mobileViewTarget
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const imageDataRef = useRef<ImageData | null>(null);
   const [matchedCount, setMatchedCount] = useState(0);
-
-  // Helper buffer to convert RGBA components to the system's native 32-bit integer format
-  const intBuffer = useRef(new ArrayBuffer(4));
-  const intView8 = useRef(new Uint8ClampedArray(intBuffer.current));
-  const intView32 = useRef(new Uint32Array(intBuffer.current));
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !sourceData) return;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
+    if (!canvas) return;
 
     if (canvas.width !== width || canvas.height !== height) {
       canvas.width = width;
       canvas.height = height;
+      imageDataRef.current = null;
     }
 
-    const targetSet = new Set<number>();
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
 
-    // Stats for dynamic color calculation
+    const activeColor = mobileViewTarget?.type === 'color' ? mobileViewTarget.id : hoveredColor;
+    const activeGroup = mobileViewTarget?.type === 'group' ? mobileViewTarget.id : hoveredGroupId;
+
+    let targetKey: number | undefined;
+    let groupIndex: number | undefined;
     let totalR = 0;
     let totalG = 0;
     let totalB = 0;
     let count = 0;
 
-    const activeColor = mobileViewTarget?.type === 'color' ? mobileViewTarget.id : hoveredColor;
-    const activeGroup = mobileViewTarget?.type === 'group' ? mobileViewTarget.id : hoveredGroupId;
-
-    const addTargetColor = (hex: string) => {
+    const addColor = (hex: string) => {
       const rgb = hexToRgb(hex);
-      if (rgb) {
-        // Accumulate for avg calculation
-        totalR += rgb.r;
-        totalG += rgb.g;
-        totalB += rgb.b;
-        count++;
-
-        // Write bytes to buffer to get correct Int32
-        intView8.current[0] = rgb.r;
-        intView8.current[1] = rgb.g;
-        intView8.current[2] = rgb.b;
-        intView8.current[3] = 255;
-        targetSet.add(intView32.current[0]);
-      }
+      if (!rgb) return;
+      totalR += rgb.r;
+      totalG += rgb.g;
+      totalB += rgb.b;
+      count++;
     };
 
     if (activeColor) {
-      addTargetColor(activeColor);
+      const rgb = hexToRgb(activeColor);
+      if (!rgb) return;
+      targetKey = rgbaKey(rgb.r, rgb.g, rgb.b);
+      groupIndex = masks.colorToGroup.get(targetKey);
+      addColor(activeColor);
     } else if (activeGroup) {
-      const group = colorGroups.find(g => g.id === activeGroup);
-      group?.members.forEach(m => addTargetColor(m.hex));
-    }
-
-    if (targetSet.size === 0) {
-      ctx.clearRect(0, 0, width, height);
+      groupIndex = colorGroups.findIndex((group) => group.id === activeGroup);
+      if (groupIndex < 0) return;
+      colorGroups[groupIndex].members.forEach((member) => addColor(member.hex));
+    } else {
       return;
     }
 
-    // --- Dynamic Mask Color Calculation ---
-    // Calculates complementary color with adjusted saturation/lightness
-    const avgR = totalR / count;
-    const avgG = totalG / count;
-    const avgB = totalB / count;
-
-    // Convert RGB to HSL
-    const rNorm = avgR / 255, gNorm = avgG / 255, bNorm = avgB / 255;
-    const max = Math.max(rNorm, gNorm, bNorm), min = Math.min(rNorm, gNorm, bNorm);
-    let h = 0, s = 0, l = (max + min) / 2;
-
-    if (max !== min) {
-      const d = max - min;
-      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-      switch (max) {
-        case rNorm: h = (gNorm - bNorm) / d + (gNorm < bNorm ? 6 : 0); break;
-        case gNorm: h = (bNorm - rNorm) / d + 2; break;
-        case bNorm: h = (rNorm - gNorm) / d + 4; break;
-      }
-      h /= 6;
+    if (count === 0) {
+      ctx.clearRect(0, 0, width, height);
+      setMatchedCount(0);
+      return;
     }
 
-    let overlayH, overlayS, overlayL;
+    const hsl = rgbToHsl(totalR / count, totalG / count, totalB / count);
+    let overlayH: number;
+    let overlayS: number;
+    let overlayL: number;
 
-    // Special handling for Greys (Low saturation targets)
-    if (s < 0.15) {
-      // If target is Light Grey/White -> Mask is Dark Slate
-      // If target is Dark Grey/Black -> Mask is Cream/Off-White
-      if (l > 0.5) {
-        overlayH = 220 / 360;
-        overlayS = 0.20;
-        overlayL = 0.20;
+    if (hsl.s < 15) {
+      if (hsl.l > 50) {
+        overlayH = 220;
+        overlayS = 20;
+        overlayL = 20;
       } else {
-        overlayH = 45 / 360;
-        overlayS = 0.20;
-        overlayL = 0.85;
+        overlayH = 45;
+        overlayS = 20;
+        overlayL = 85;
       }
     } else {
-      // Color Target -> Complementary Hue
-      overlayH = (h + 0.5) % 1;
-      overlayS = 0.25; // Tone down saturation
-      overlayL = l > 0.5 ? 0.2 : 0.85; // Invert lightness for contrast
+      overlayH = (hsl.h + 180) % 360;
+      overlayS = 25;
+      overlayL = hsl.l > 50 ? 20 : 85;
     }
 
-    // Convert back to RGB for display
-    const hue2rgb = (p: number, q: number, t: number) => {
-      if (t < 0) t += 1;
-      if (t > 1) t -= 1;
-      if (t < 1 / 6) return p + (q - p) * 6 * t;
-      if (t < 1 / 2) return q;
-      if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6;
-      return p;
-    };
+    const overlayRgb = hslToRgb(overlayH, overlayS, overlayL);
+    const fillColorInt = rgbaKey(overlayRgb.r, overlayRgb.g, overlayRgb.b, 200);
 
-    const q = overlayL < 0.5 ? overlayL * (1 + overlayS) : overlayL + overlayS - overlayL * overlayS;
-    const p = 2 * overlayL - q;
-    const rOut = hue2rgb(p, q, overlayH + 1 / 3);
-    const gOut = hue2rgb(p, q, overlayH);
-    const bOut = hue2rgb(p, q, overlayH - 1 / 3);
-
-    // Set buffer to the calculated overlay color
-    intView8.current[0] = Math.round(rOut * 255);
-    intView8.current[1] = Math.round(gOut * 255);
-    intView8.current[2] = Math.round(bOut * 255);
-    intView8.current[3] = 200; // ~80% Opacity
-
-    const fillColorInt = intView32.current[0];
-
-    // --- Fill & Punch ---
-    const imageData = ctx.createImageData(width, height);
+    let imageData = imageDataRef.current;
+    if (!imageData || imageData.width !== width || imageData.height !== height) {
+      imageData = ctx.createImageData(width, height);
+      imageDataRef.current = imageData;
+    }
     const output32 = new Uint32Array(imageData.data.buffer);
-
-    // Fill entire overlay with mask color
     output32.fill(fillColorInt);
 
+    // Group masks are precomputed once per image/group change. A hover only
+    // walks the matching pixels, never the full image.
+    const indices = groupIndex !== undefined ? masks.groupIndices[groupIndex] : undefined;
     let matchCount = 0;
 
-    // Iterate pixels and make matches transparent (punch holes)
-    if (targetSet.size === 1) {
-      const target = targetSet.values().next().value;
-      for (let i = 0; i < sourceData.length; i++) {
-        if (sourceData[i] === target) {
-          output32[i] = 0;
+    if (indices) {
+      if (targetKey !== undefined) {
+        for (let i = 0; i < indices.length; i++) {
+          const index = indices[i];
+          if (sourceData[index] === targetKey) {
+            output32[index] = 0;
+            matchCount++;
+          }
+        }
+      } else {
+        for (let i = 0; i < indices.length; i++) {
+          output32[indices[i]] = 0;
           matchCount++;
         }
       }
-    } else {
+    } else if (targetKey !== undefined) {
+      // A color not present in the significant groups: rare fallback.
       for (let i = 0; i < sourceData.length; i++) {
-        if (targetSet.has(sourceData[i])) {
+        if (sourceData[i] === targetKey) {
           output32[i] = 0;
           matchCount++;
         }
@@ -680,8 +675,7 @@ const HighlightOverlay: React.FC<HighlightOverlayProps> = ({
 
     ctx.putImageData(imageData, 0, 0);
     setMatchedCount(matchCount);
-
-  }, [sourceData, width, height, hoveredColor, hoveredGroupId, colorGroups, mobileViewTarget]);
+  }, [sourceData, masks, width, height, hoveredColor, hoveredGroupId, colorGroups, mobileViewTarget]);
 
   const showZoomHint = matchedCount > 0 && matchedCount < (width * height * 0.001);
 
@@ -692,7 +686,7 @@ const HighlightOverlay: React.FC<HighlightOverlayProps> = ({
         className="absolute inset-0 w-full h-full object-contain pointer-events-none z-20"
       />
       {showZoomHint && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-[#33569a] text-white px-3 py-1.5 rounded-full text-[10px] font-bold uppercase tracking-wide shadow-lg z-30 flex items-center gap-2 animate-pulse-fast">
+        <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-accent text-white px-3 py-1.5 rounded-full text-2xs font-bold uppercase tracking-wide shadow-lg z-30 flex items-center gap-control animate-pulse-fast">
           <i className="fa-solid fa-search-plus"></i>
           <span>Small area - {matchedCount} pixels</span>
         </div>

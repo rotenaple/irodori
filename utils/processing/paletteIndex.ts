@@ -1,0 +1,175 @@
+import type { ColorGroup, PaletteColor } from '../../types';
+import { hexToRgb } from '../colorUtils';
+import { perceptualDistSq } from './distance';
+
+export const packRgb = (r: number, g: number, b: number): number => (r << 16) | (g << 8) | b;
+
+export interface PaletteIndex {
+  paletteSize: number;
+  groupCount: number;
+  /** Palette index -> group index, or -1 when the entry is not part of a group. */
+  paletteToGroup: Int16Array;
+  /** Palette index -> compact key used by the edge/reconstruction passes. */
+  paletteToGroupKey: Int16Array;
+  /** Compact group key -> a representative palette index. */
+  groupKeyToPaletteIdx: Int16Array;
+  /** Exact source color -> palette index. */
+  colorToPaletteIdx: Map<number, number>;
+  /** Compact group key -> original RGB, used for edge decisions. */
+  colorR: Uint8Array;
+  colorG: Uint8Array;
+  colorB: Uint8Array;
+  /** Palette index -> original RGB, for member-level edge matching. */
+  paletteR: Uint8Array;
+  paletteG: Uint8Array;
+  paletteB: Uint8Array;
+  /** Compact group key -> palette indices belonging to that group. */
+  groupPaletteIndices: number[][];
+}
+
+/**
+ * Pick the member of a group whose original colour is closest to a pixel.
+ *
+ * Edge passes must not send every reassigned pixel to the group's *first*
+ * member: in tint mode each member has its own target, so using an arbitrary
+ * one produces flat, jagged patches along boundaries.
+ */
+export function nearestPaletteInGroup(
+  index: PaletteIndex,
+  groupKey: number,
+  r: number,
+  g: number,
+  b: number
+): number {
+  const candidates = groupKey < index.groupCount
+    ? index.groupPaletteIndices[groupKey]
+    : [groupKey - index.groupCount];
+  if (!candidates || candidates.length === 0) return 0;
+
+  let best = candidates[0];
+  let bestDistance = Infinity;
+  for (const paletteIndex of candidates) {
+    const distance = perceptualDistSq(
+      r, g, b,
+      index.paletteR[paletteIndex], index.paletteG[paletteIndex], index.paletteB[paletteIndex]
+    );
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = paletteIndex;
+    }
+  }
+  return best;
+}
+
+/**
+ * Build the shared palette/group index used by every worker stage.
+ *
+ * The previous implementation mapped a group id to the *last* palette entry
+ * with that id. That made every member of a tinted group resolve to the last
+ * member's target color, flattening the texture. This builds a complete map
+ * and keeps exact member entries pointing at their own palette index.
+ */
+export function buildPaletteIndex(
+  palette: PaletteColor[],
+  colorGroups: ColorGroup[]
+): PaletteIndex {
+  const paletteSize = palette.length;
+  const groupCount = colorGroups.length;
+  const groupIndexById = new Map<string, number>();
+  colorGroups.forEach((group, index) => groupIndexById.set(group.id, index));
+
+  const paletteToGroup = new Int16Array(paletteSize).fill(-1);
+  const paletteToGroupKey = new Int16Array(paletteSize);
+  const colorToPaletteIdx = new Map<number, number>();
+
+  for (let i = 0; i < paletteSize; i++) {
+    const entry = palette[i];
+    const groupIndex = groupIndexById.get(entry.id) ?? -1;
+    paletteToGroup[i] = groupIndex;
+    paletteToGroupKey[i] = groupIndex >= 0 ? groupIndex : groupCount + i;
+    colorToPaletteIdx.set(packRgb(entry.r, entry.g, entry.b), i);
+  }
+
+  const compactSize = groupCount + paletteSize;
+  const groupKeyToPaletteIdx = new Int16Array(compactSize).fill(-1);
+  for (let i = 0; i < paletteSize; i++) {
+    const key = paletteToGroupKey[i];
+    if (groupKeyToPaletteIdx[key] === -1) groupKeyToPaletteIdx[key] = i;
+  }
+  // A disabled group has no palette entries. It cannot be reached by a pixel
+  // key, but keep the array safe for defensive lookups.
+  for (let key = 0; key < compactSize; key++) {
+    if (groupKeyToPaletteIdx[key] === -1) groupKeyToPaletteIdx[key] = 0;
+  }
+
+  const colorR = new Uint8Array(compactSize);
+  const colorG = new Uint8Array(compactSize);
+  const colorB = new Uint8Array(compactSize);
+  const paletteR = new Uint8Array(paletteSize);
+  const paletteG = new Uint8Array(paletteSize);
+  const paletteB = new Uint8Array(paletteSize);
+  const groupPaletteIndices: number[][] = Array.from({ length: compactSize }, () => []);
+
+  for (let i = 0; i < paletteSize; i++) {
+    const key = groupCount + i;
+    colorR[key] = palette[i].r;
+    colorG[key] = palette[i].g;
+    colorB[key] = palette[i].b;
+    paletteR[i] = palette[i].r;
+    paletteG[i] = palette[i].g;
+    paletteB[i] = palette[i].b;
+    groupPaletteIndices[paletteToGroupKey[i]].push(i);
+  }
+
+  for (let gi = 0; gi < groupCount; gi++) {
+    const group = colorGroups[gi];
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let count = 0;
+    for (const member of group.members) {
+      const rgb = hexToRgb(member.hex);
+      if (!rgb) continue;
+      r += rgb.r;
+      g += rgb.g;
+      b += rgb.b;
+      count++;
+    }
+
+    if (count > 0) {
+      colorR[gi] = Math.round(r / count);
+      colorG[gi] = Math.round(g / count);
+      colorB[gi] = Math.round(b / count);
+    } else {
+      // Fall back to the first palette entry belonging to this group.
+      let fallback = -1;
+      for (let i = 0; i < paletteSize; i++) {
+        if (paletteToGroup[i] === gi) {
+          fallback = i;
+          break;
+        }
+      }
+      if (fallback >= 0) {
+        colorR[gi] = palette[fallback].r;
+        colorG[gi] = palette[fallback].g;
+        colorB[gi] = palette[fallback].b;
+      }
+    }
+  }
+
+  return {
+    paletteSize,
+    groupCount,
+    paletteToGroup,
+    paletteToGroupKey,
+    groupKeyToPaletteIdx,
+    colorToPaletteIdx,
+    colorR,
+    colorG,
+    colorB,
+    paletteR,
+    paletteG,
+    paletteB,
+    groupPaletteIndices,
+  };
+}

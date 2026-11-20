@@ -4,6 +4,8 @@ Irodori is a browser-based flag and image recoloring tool. It extracts the domin
 
 ## Quick start
 
+Requires Node.js 22+.
+
 ```bash
 npm install
 npm run dev
@@ -16,6 +18,18 @@ For a production build:
 ```bash
 npm run build
 ```
+
+## Development checks
+
+```bash
+npm run typecheck   # tsc --noEmit
+npm run lint        # ESLint
+npm test            # Vitest
+npm run test:e2e    # Playwright; run `npx playwright install chromium` once
+npm run check       # typecheck + lint + tests + production build
+```
+
+The quality plan and test strategy live in [docs/quality-plan.md](docs/quality-plan.md).
 
 ## How to use
 

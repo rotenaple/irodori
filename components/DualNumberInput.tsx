@@ -38,7 +38,7 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
   onValue1Change,
   onValue2Change,
   onLockToggle,
-  infoKey,
+  infoKey: _infoKey,
   isInfoOpen,
   onInfoToggle,
   infoContent,
@@ -53,12 +53,12 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
 }) => {
   return (
     <div className="space-y-0.5">
-      <div className="flex justify-between items-center text-[10px] font-bold text-[#333] uppercase tracking-wide">
-        <div className="flex items-center gap-2">
+      <div className="flex justify-between items-center text-2xs font-bold text-ink uppercase tracking-wide">
+        <div className="flex items-center gap-control">
           <span>{label}</span>
           <button 
             onClick={onInfoToggle}
-            className={`px-1 transition-colors ${isInfoOpen ? 'text-[#33569a]' : 'text-[#33569a]/70 hover:text-[#33569a]'}`}
+            className={`px-1 transition-colors ${isInfoOpen ? 'text-accent' : 'text-accent/70 hover:text-accent'}`}
             title="Information"
           >
             <i className="fa-solid fa-circle-info"></i>
@@ -67,7 +67,7 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
         {headerRight}
       </div>
       {infoContent}
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-tight">
         <div className="flex items-center bg-white border border-slate-300 rounded px-1.5 py-0.5 flex-1">
           <input 
             type="number" 
@@ -84,30 +84,32 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                onIncrement1 ? onIncrement1() : onValue1Change(Math.min(max1, Math.floor(value1) + 1));
+                if (onIncrement1) onIncrement1();
+                else onValue1Change(Math.min(max1, Math.floor(value1) + 1));
               } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                onDecrement1 ? onDecrement1() : onValue1Change(Math.max(min1, Math.ceil(value1) - 1));
+                if (onDecrement1) onDecrement1();
+                else onValue1Change(Math.max(min1, Math.ceil(value1) - 1));
               }
             }}
-            className="w-full text-[10px] font-mono text-center border-0 outline-none bg-transparent [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+            className="w-full text-2xs font-mono text-center border-0 bg-transparent [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
           <div className="flex flex-col -my-1">
             <button 
               onClick={() => onIncrement1 ? onIncrement1() : onValue1Change(Math.min(max1, Math.floor(value1) + 1))}
-              className="text-[8px] text-slate-500 hover:text-slate-700 leading-none h-2"
+              className="text-4xs text-slate-500 hover:text-slate-700 leading-none h-2"
             >
               ▲
             </button>
             <button 
               onClick={() => onDecrement1 ? onDecrement1() : onValue1Change(Math.max(min1, Math.ceil(value1) - 1))}
-              className="text-[8px] text-slate-500 hover:text-slate-700 leading-none h-2"
+              className="text-4xs text-slate-500 hover:text-slate-700 leading-none h-2"
             >
               ▼
             </button>
           </div>
         </div>
-        <span className="text-slate-400 text-[10px]">{separator}</span>
+        <span className="text-slate-400 text-2xs">{separator}</span>
         <div className={`flex items-center bg-white border border-slate-300 rounded px-1.5 py-0.5 flex-1 ${locked ? 'opacity-50' : ''}`}>
           <input 
             type="number" 
@@ -125,26 +127,32 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
             onKeyDown={(e) => {
               if (e.key === 'ArrowUp') {
                 e.preventDefault();
-                if (!locked) onIncrement2 ? onIncrement2() : onValue2Change(Math.min(max2, Math.floor(value2) + 1));
+                if (!locked) {
+                  if (onIncrement2) onIncrement2();
+                  else onValue2Change(Math.min(max2, Math.floor(value2) + 1));
+                }
               } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
-                if (!locked) onDecrement2 ? onDecrement2() : onValue2Change(Math.max(min2, Math.ceil(value2) - 1));
+                if (!locked) {
+                  if (onDecrement2) onDecrement2();
+                  else onValue2Change(Math.max(min2, Math.ceil(value2) - 1));
+                }
               }
             }}
-            className="w-full text-[10px] font-mono text-center border-0 outline-none bg-transparent disabled:cursor-not-allowed [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+            className="w-full text-2xs font-mono text-center border-0 bg-transparent disabled:cursor-not-allowed [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
           />
           <div className="flex flex-col -my-1">
             <button 
               disabled={locked}
               onClick={() => onIncrement2 ? onIncrement2() : onValue2Change(Math.min(max2, Math.floor(value2) + 1))}
-              className="text-[8px] text-slate-500 hover:text-slate-700 leading-none h-2 disabled:opacity-30"
+              className="text-4xs text-slate-500 hover:text-slate-700 leading-none h-2 disabled:opacity-30"
             >
               ▲
             </button>
             <button 
               disabled={locked}
               onClick={() => onDecrement2 ? onDecrement2() : onValue2Change(Math.max(min2, Math.ceil(value2) - 1))}
-              className="text-[8px] text-slate-500 hover:text-slate-700 leading-none h-2 disabled:opacity-30"
+              className="text-4xs text-slate-500 hover:text-slate-700 leading-none h-2 disabled:opacity-30"
             >
               ▼
             </button>
@@ -152,10 +160,10 @@ export const DualNumberInput: React.FC<DualNumberInputProps> = ({
         </div>
         <button 
           onClick={onLockToggle}
-          className={`w-6 h-6 rounded flex items-center justify-center transition-colors shrink-0 ${locked ? 'bg-[#33569a] text-white' : 'bg-slate-200 text-slate-400 hover:bg-slate-300'}`}
+          className={`w-6 h-6 rounded flex items-center justify-center transition-colors shrink-0 ${locked ? 'bg-accent text-white' : 'bg-slate-200 text-slate-400 hover:bg-slate-300'}`}
           title={locked ? unlockTitle : lockTitle}
         >
-          <i className={`fa-solid ${locked ? 'fa-lock' : 'fa-unlock'} text-[10px]`}></i>
+          <i className={`fa-solid ${locked ? 'fa-lock' : 'fa-unlock'} text-2xs`}></i>
         </button>
       </div>
     </div>

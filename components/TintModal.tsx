@@ -1,22 +1,28 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useId } from 'react';
 import { TintSettings, ColorInstance } from '../types';
-import { hslToRgb, rgbToHex, hexToRgb, rgbToHsl } from '../utils/colorUtils';
+import { applyTintToHex, hslToHex } from '../utils/colorUtils';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface TintModalProps {
   groupId: string;
   baseHue: number;
   currentSettings: TintSettings | undefined;
   colorMembers: ColorInstance[];
+  /** Optional per-member base hue, used for supergroup previews. */
+  memberBaseHues?: Record<string, number>;
   showPreviews?: boolean;
   onChange: (settings: TintSettings | null) => void;
   onClose: () => void;
 }
 
 export const TintModal: React.FC<TintModalProps> = ({
-  groupId, baseHue, currentSettings, colorMembers, showPreviews = true, onChange, onClose
+  groupId: _groupId, baseHue, currentSettings, colorMembers, memberBaseHues, showPreviews = true, onChange, onClose
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  
+  const containerRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  useModalA11y(containerRef, onClose);
+
   // Initialize with current settings or defaults
   const [hue, setHue] = useState(currentSettings?.hue ?? Math.round(baseHue));
   const [saturation, setSaturation] = useState(currentSettings?.saturation ?? 0);
@@ -24,6 +30,7 @@ export const TintModal: React.FC<TintModalProps> = ({
   const [hueForce, setHueForce] = useState(currentSettings?.hueForce ?? 100);
   const [saturationForce, setSaturationForce] = useState(currentSettings?.saturationForce ?? 100);
   const [lightnessForce, setLightnessForce] = useState(currentSettings?.lightnessForce ?? 100);
+  const [includeAchromatic, setIncludeAchromatic] = useState(currentSettings?.includeAchromatic ?? true);
 
   // Draw hue spectrum canvas (1D rainbow)
   useEffect(() => {
@@ -55,35 +62,27 @@ export const TintModal: React.FC<TintModalProps> = ({
     setHue(newHue);
   };
 
-  // Preview the tinted color
-  const previewHsl = {
-    h: hue,
-    s: Math.max(0, Math.min(100, 70 + saturation * 0.3)),
-    l: Math.max(0, Math.min(100, 50 + lightness * 0.5))
+  const currentTint: TintSettings = {
+    hue,
+    saturation,
+    lightness,
+    hueForce,
+    saturationForce,
+    lightnessForce,
+    includeAchromatic,
   };
-  const previewRgb = hslToRgb(previewHsl.h, previewHsl.s, previewHsl.l);
-  const previewHex = rgbToHex(previewRgb.r, previewRgb.g, previewRgb.b);
 
-  // Original color preview
-  const originalRgb = hslToRgb(baseHue, 70, 50);
-  const originalHex = rgbToHex(originalRgb.r, originalRgb.g, originalRgb.b);
+  // Preview and output must use the exact same transform. The previous
+  // local implementation used different saturation/lightness scaling and
+  // ignored the group's base hue, so the preview did not match the result.
+  const applyTintToColor = (hex: string): string =>
+    applyTintToHex(hex, memberBaseHues?.[hex.toLowerCase()] ?? baseHue, currentTint);
 
-  // Function to apply tint to a color
-  const applyTintToColor = (hex: string): string => {
-    const rgb = hexToRgb(hex);
-    const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
-    
-    // Apply tint transformations with force factors
-    const newH = hsl.h + (hue - hsl.h) * (hueForce / 100);
-    const newS = Math.max(0, Math.min(100, hsl.s + saturation * 0.3 * (saturationForce / 100)));
-    const newL = Math.max(0, Math.min(100, hsl.l + lightness * 0.5 * (lightnessForce / 100)));
-    
-    const newRgb = hslToRgb(newH, newS, newL);
-    return rgbToHex(newRgb.r, newRgb.g, newRgb.b);
-  };
+  const originalHex = hslToHex(baseHue, 70, 50);
+  const previewHex = applyTintToColor(originalHex);
 
   const handleApply = () => {
-    onChange({ hue, saturation, lightness, hueForce, saturationForce, lightnessForce });
+    onChange({ hue, saturation, lightness, hueForce, saturationForce, lightnessForce, includeAchromatic });
     onClose();
   };
 
@@ -93,10 +92,18 @@ export const TintModal: React.FC<TintModalProps> = ({
   };
 
   return (
-    <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md sm:max-w-lg md:max-w-2xl flex flex-col overflow-hidden max-h-[90vh]" onClick={e => e.stopPropagation()}>
+    <div
+      className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md sm:max-w-lg md:max-w-2xl flex flex-col overflow-hidden max-h-[90vh]"
+      onClick={e => e.stopPropagation()}
+      ref={containerRef}
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      tabIndex={-1}
+    >
       <div className="flex items-center justify-between px-5 py-4 border-b border-slate-100">
-        <h3 className="text-xs font-bold uppercase tracking-widest text-slate-500">Tint Settings</h3>
-        <button onClick={onClose} className="w-8 h-8 rounded-full bg-slate-50 text-slate-400 flex items-center justify-center hover:bg-slate-100 hover:text-slate-600 transition-colors">
+        <h3 id={titleId} className="text-xs font-bold uppercase tracking-widest text-slate-500">Tint Settings</h3>
+        <button onClick={onClose} aria-label="Close tint settings" className="w-8 h-8 rounded-full bg-slate-50 text-slate-400 flex items-center justify-center hover:bg-slate-100 hover:text-slate-600 transition-colors">
           <i className="fa-solid fa-xmark text-sm"></i>
         </button>
       </div>
@@ -105,10 +112,10 @@ export const TintModal: React.FC<TintModalProps> = ({
         <div className="space-y-4">
           {/* Compact Color Preview - Original | Tinted side by side */}
           {showPreviews && (
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-2 gap-control">
             {/* Original Colors */}
             <div className="space-y-1">
-              <div className="text-[9px] font-bold uppercase text-slate-400 text-center">Original</div>
+              <div className="text-3xs font-bold uppercase text-slate-400 text-center">Original</div>
               <div className="flex gap-0.5 h-12 rounded-lg overflow-hidden border border-slate-200 shadow-inner">
                 {colorMembers && colorMembers.length > 0 ? (
                   colorMembers.slice(0, 12).map((color, idx) => (
@@ -127,7 +134,7 @@ export const TintModal: React.FC<TintModalProps> = ({
             
             {/* Tinted Colors */}
             <div className="space-y-1">
-              <div className="text-[9px] font-bold uppercase text-slate-400 text-center">Tinted</div>
+              <div className="text-3xs font-bold uppercase text-slate-400 text-center">Tinted</div>
               <div className="flex gap-0.5 h-12 rounded-lg overflow-hidden border border-slate-200 shadow-inner">
                 {colorMembers && colorMembers.length > 0 ? (
                   colorMembers.slice(0, 12).map((color, idx) => (
@@ -148,35 +155,41 @@ export const TintModal: React.FC<TintModalProps> = ({
 
           {/* Unified Hue Picker - 1D rainbow */}
           <div className="space-y-2">
-            <div className="text-[11px] font-bold uppercase text-slate-600 tracking-wide">Hue</div>
+            <div className="text-ui-xs font-bold uppercase text-slate-600 tracking-wide">Hue</div>
             <canvas
               ref={canvasRef} width={400} height={40}
+              role="img"
+              aria-label="Hue spectrum"
               className="w-full rounded-xl border border-slate-200 cursor-crosshair shadow-sm block"
               onMouseDown={handleCanvasInteract}
               onMouseMove={(e) => e.buttons === 1 && handleCanvasInteract(e)}
               onTouchMove={handleCanvasInteract}
             />
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-x-4">
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Value</span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-control sm:gap-x-4">
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Value</span>
                 <input 
                   type="number" min="0" max="360" value={hue}
+                  aria-label="Hue"
+                  data-autofocus
                   onChange={(e) => setHue(Math.max(0, Math.min(360, parseInt(e.target.value) || 0)))}
                   className="flex-1 bg-white border border-slate-200 rounded-md py-1 px-2 text-center font-mono text-xs text-slate-600 h-7 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
-                <span className="text-[9px] text-slate-400"></span>
+                <span className="text-3xs text-slate-400"></span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Strength</span>
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Strength</span>
                 <input 
                   type="range" min="0" max="100" step="1" value={hueForce}
+                  aria-label="Hue strength slider"
                   onChange={(e) => setHueForce(parseInt(e.target.value))}
                   className="custom-slider flex-1"
                 />
                 <input 
                   type="number" min="0" max="100" value={hueForce}
+                  aria-label="Hue strength"
                   onChange={(e) => setHueForce(Math.max(0, Math.min(100, parseInt(e.target.value) || 0)))}
-                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-[10px] text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-2xs text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
               </div>
             </div>
@@ -184,32 +197,36 @@ export const TintModal: React.FC<TintModalProps> = ({
 
           {/* Saturation */}
           <div className="space-y-2">
-            <div className="text-[11px] font-bold uppercase text-slate-600 tracking-wide">Saturation</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-x-4">
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Value</span>
+            <div className="text-ui-xs font-bold uppercase text-slate-600 tracking-wide">Saturation</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-control sm:gap-x-4">
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Value</span>
                 <input 
                   type="range" min="-100" max="100" step="1" value={saturation}
+                  aria-label="Saturation slider"
                   onChange={(e) => setSaturation(parseInt(e.target.value))}
                   className="custom-slider flex-1"
                 />
                 <input 
                   type="number" min="-100" max="100" value={saturation}
+                  aria-label="Saturation"
                   onChange={(e) => setSaturation(Math.max(-100, Math.min(100, parseInt(e.target.value) || 0)))}
-                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-[10px] text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-2xs text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Strength</span>
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Strength</span>
                 <input 
                   type="range" min="0" max="100" step="1" value={saturationForce}
+                  aria-label="Saturation strength slider"
                   onChange={(e) => setSaturationForce(parseInt(e.target.value))}
                   className="custom-slider flex-1"
                 />
                 <input 
                   type="number" min="0" max="100" value={saturationForce}
+                  aria-label="Saturation strength"
                   onChange={(e) => setSaturationForce(Math.max(0, Math.min(100, parseInt(e.target.value) || 0)))}
-                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-[10px] text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-2xs text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
               </div>
             </div>
@@ -217,36 +234,54 @@ export const TintModal: React.FC<TintModalProps> = ({
 
           {/* Lightness */}
           <div className="space-y-2">
-            <div className="text-[11px] font-bold uppercase text-slate-600 tracking-wide">Lightness</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-x-4">
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Value</span>
+            <div className="text-ui-xs font-bold uppercase text-slate-600 tracking-wide">Lightness</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-control sm:gap-x-4">
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Value</span>
                 <input 
                   type="range" min="-100" max="100" step="1" value={lightness}
+                  aria-label="Lightness slider"
                   onChange={(e) => setLightness(parseInt(e.target.value))}
                   className="custom-slider flex-1"
                 />
                 <input 
                   type="number" min="-100" max="100" value={lightness}
+                  aria-label="Lightness"
                   onChange={(e) => setLightness(Math.max(-100, Math.min(100, parseInt(e.target.value) || 0)))}
-                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-[10px] text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-2xs text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
               </div>
-              <div className="flex items-center gap-2">
-                <span className="text-[9px] text-slate-500 w-12">Strength</span>
+              <div className="flex items-center gap-control">
+                <span className="text-3xs text-slate-500 w-12">Strength</span>
                 <input 
                   type="range" min="0" max="100" step="1" value={lightnessForce}
+                  aria-label="Lightness strength slider"
                   onChange={(e) => setLightnessForce(parseInt(e.target.value))}
                   className="custom-slider flex-1"
                 />
                 <input 
                   type="number" min="0" max="100" value={lightnessForce}
+                  aria-label="Lightness strength"
                   onChange={(e) => setLightnessForce(Math.max(0, Math.min(100, parseInt(e.target.value) || 0)))}
-                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-[10px] text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                  className="w-12 bg-white border border-slate-200 rounded-md py-0.5 text-center font-mono text-2xs text-slate-600 h-6 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
                 />
               </div>
             </div>
           </div>
+
+          <label className="flex items-center gap-2 text-2xs text-slate-600 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeAchromatic}
+              onChange={(event) => setIncludeAchromatic(event.target.checked)}
+              className="w-3.5 h-3.5"
+              aria-label="Tint greys and white"
+            />
+            <span className="font-bold uppercase tracking-wide">Tint greys &amp; white</span>
+            <span className="text-slate-400 normal-case tracking-normal">
+              — apply hue and saturation to neutral areas too
+            </span>
+          </label>
         </div>
       </div>
 
@@ -254,7 +289,7 @@ export const TintModal: React.FC<TintModalProps> = ({
         {currentSettings && (
           <button
             onClick={handleReset}
-            className="h-11 px-4 bg-white text-red-500 border border-red-100 rounded-xl font-bold uppercase tracking-widest text-[9px] shadow-sm active:scale-[0.98] transition-all hover:bg-red-50 flex items-center justify-center gap-2 whitespace-nowrap"
+            className="h-11 px-4 bg-white text-red-500 border border-red-100 rounded-xl font-bold uppercase tracking-widest text-3xs shadow-sm active:scale-[0.98] transition-all hover:bg-red-50 flex items-center justify-center gap-control whitespace-nowrap"
             title="Remove tint from this group"
           >
             Reset
@@ -262,7 +297,7 @@ export const TintModal: React.FC<TintModalProps> = ({
         )}
         <button 
           onClick={handleApply} 
-          className="flex-1 bg-[#333] text-white rounded-xl h-11 font-bold uppercase tracking-widest text-[11px] shadow-lg active:scale-[0.98] transition-all hover:bg-black flex items-center justify-center gap-2"
+          className="flex-1 bg-ink text-white rounded-xl h-11 font-bold uppercase tracking-widest text-ui-xs shadow-lg active:scale-[0.98] transition-all hover:bg-black flex items-center justify-center gap-control"
         >
           <i className="fa-solid fa-check"></i> Apply Tint
         </button>

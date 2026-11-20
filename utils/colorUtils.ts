@@ -1,4 +1,4 @@
-import { ColorRGB, PaletteColor, ColorGroup, ColorInstance, ColorHSL, TintSettings } from '../types';
+import { ColorRGB, ColorGroup, ColorInstance, TintSettings } from '../types';
 
 export const rgbToHex = (r: number, g: number, b: number): string => {
   const componentToHex = (c: number) => {
@@ -23,7 +23,8 @@ export const rgbToHsl = (r: number, g: number, b: number): { h: number; s: numbe
   b /= 255;
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
-  let h = 0, s = 0, l = (max + min) / 2;
+  let h = 0, s = 0;
+  const l = (max + min) / 2;
 
   if (max !== min) {
     const d = max - min;
@@ -114,69 +115,59 @@ export const shiftHue = (h: number, shift: number): number => {
 };
 
 /**
- * Apply a hue shift to a color while preserving saturation and lightness.
- * @param hex - The source color in hex format
- * @param baseHue - The reference hue of the color group (0-360)
- * @param targetHue - The target hue to shift to (0-360)
- * @returns The shifted color in hex format
- */
-export const applyHueTint = (hex: string, baseHue: number, targetHue: number): string => {
-  const hsl = hexToHsl(hex);
-  if (!hsl) return hex;
-
-  // For achromatic colors (very low saturation), optionally add saturation
-  // or return unchanged - we'll preserve them unchanged for now
-  if (hsl.s < 5) {
-    return hex;
-  }
-
-  // Calculate the hue offset from the group's base hue
-  const hueOffset = getHueDifference(baseHue, hsl.h);
-
-  // Apply the same offset to the target hue
-  const newHue = shiftHue(targetHue, hueOffset);
-
-  return hslToHex(newHue, hsl.s, hsl.l);
-};
-
-/**
- * Apply full tint settings to a hex color.
+ * Apply full tint settings to an RGB color.
  * Includes hue shift, saturation adjustment, lightness adjustment, and force.
+ *
+ * This is the single tint implementation used by the UI preview, SVG export,
+ * and raster worker. Keeping one implementation prevents preview/output drift.
  */
-export const applyTintToHex = (hex: string, baseHue: number, tint: TintSettings): string => {
-  const hsl = hexToHsl(hex);
-  if (!hsl) return hex;
+export const applyTintToRgb = (rgb: ColorRGB, baseHue: number, tint: TintSettings): ColorRGB => {
+  const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
 
-  // For achromatic colors (very low saturation), only apply lightness
-  if (hsl.s < 5) {
+  // Achromatic colours can now be tinted. When opted out, only their
+  // lightness changes as before.
+  const achromatic = hsl.s < 5;
+  if (achromatic && tint.includeAchromatic === false) {
     const lForce = tint.lightnessForce / 100;
     const adjustedL = Math.max(0, Math.min(100, hsl.l + tint.lightness * lForce));
-    return hslToHex(hsl.h, hsl.s, adjustedL);
+    return hslToRgb(hsl.h, hsl.s, adjustedL);
   }
 
-  // Calculate the hue offset from the group's base hue
-  const hueOffset = getHueDifference(baseHue, hsl.h);
-
-  // Apply the same offset to the target hue
+  // Greys have no hue relationship to the group, so they take the target hue
+  // directly. Chromatic members keep their offset from the group's base hue.
+  const hueOffset = achromatic ? 0 : getHueDifference(baseHue, hsl.h);
   const targetHue = shiftHue(tint.hue, hueOffset);
 
-  // Apply individual force values for H, S, L
+  // Apply individual force values for H, S, L.
   const hForce = tint.hueForce / 100;
   const sForce = tint.saturationForce / 100;
   const lForce = tint.lightnessForce / 100;
 
-  // Blend hue based on hueForce
-  const newHue = hForce < 1 ? hsl.h + (targetHue - hsl.h) * hForce : targetHue;
+  // Blend hue based on hueForce using the shortest path around the wheel.
+  // A linear blend from 350° to 10° would otherwise travel 340° backwards
+  // instead of 20° forwards.
+  const newHue = hForce >= 1
+    ? targetHue
+    : shiftHue(hsl.h, getHueDifference(hsl.h, targetHue) * hForce);
 
-  // Apply saturation shift with saturationForce
   const saturationShift = tint.saturation * sForce;
   const newS = Math.max(0, Math.min(100, hsl.s + saturationShift));
 
-  // Apply lightness shift with lightnessForce
   const lightnessShift = tint.lightness * lForce;
   const newL = Math.max(0, Math.min(100, hsl.l + lightnessShift));
 
-  return hslToHex(newHue, newS, newL);
+  return hslToRgb(newHue, newS, newL);
+};
+
+/**
+ * Apply full tint settings to a hex color. Delegates to applyTintToRgb so the
+ * UI, SVG export, and worker cannot drift apart.
+ */
+export const applyTintToHex = (hex: string, baseHue: number, tint: TintSettings): string => {
+  const rgb = hexToRgb(hex);
+  if (!rgb) return hex;
+  const tinted = applyTintToRgb(rgb, baseHue, tint);
+  return rgbToHex(tinted.r, tinted.g, tinted.b);
 };
 
 /**
@@ -211,56 +202,63 @@ export const calculateGroupBaseHue = (members: ColorInstance[]): number => {
 };
 
 /**
- * Check if a color is achromatic (grayscale).
+ * Grouping distance in a cylindrical HSL space.
+ *
+ * The old RGB distance treated dark red and dark blue as neighbours because
+ * both are near black in absolute RGB terms. On a wavy flag that merged the
+ * folded blue shading into the red group and tore holes in the recolour.
+ *
+ * Hue now contributes explicitly, scaled by the weaker colour's saturation
+ * so greys/whites still group by lightness. Lightness carries the wave folds,
+ * so it is weighted enough to keep subtle shading in the same group while
+ * hue differences of even ~40° at full saturation push colours apart.
  */
-export const isAchromatic = (hex: string, threshold: number = 5): boolean => {
-  const hsl = hexToHsl(hex);
-  return !hsl || hsl.s < threshold;
-};
-
 export const getColorDistance = (c1: ColorRGB, c2: ColorRGB): number => {
-  const dr = c1.r - c2.r;
-  const dg = c1.g - c2.g;
-  const db = c1.b - c2.b;
-  // Perceptual distance using integer math: (dr^2 * 306 + dg^2 * 601 + db^2 * 117) / 1024
-  return Math.sqrt((dr * dr * 306 + dg * dg * 601 + db * db * 117) >> 10);
+  const a = rgbToHsl(c1.r, c1.g, c1.b);
+  const b = rgbToHsl(c2.r, c2.g, c2.b);
+
+  const saturationFactor = Math.min(a.s, b.s) / 100;
+  const hueDiff = getHueDistance(a.h, b.h) * saturationFactor * 1.2;
+  const lightDiff = Math.abs(a.l - b.l) * 1.5;
+  const satDiff = Math.abs(a.s - b.s) * 0.7;
+
+  return Math.sqrt(hueDiff * hueDiff + lightDiff * lightDiff + satDiff * satDiff);
 };
 
-export const sigmoidSnap = (r: number, k: number = 12): number => {
-  return 1 / (1 + Math.exp(-k * (r - 0.5)));
-};
+/**
+ * Map one member of a group from its source colour to the group's target
+ * while keeping that member's offset from the group representative.
+ *
+ * This is the "preserve shading" transform: if the representative red becomes
+ * green, a darker red fold becomes a darker green, and a blue fold that was
+ * wrongly absorbed into the group keeps its hue relative to the representative
+ * instead of being painted flat red.
+ */
+export const transferColorOffset = (
+  memberHex: string,
+  representativeHex: string,
+  targetHex: string
+): string => {
+  const member = hexToRgb(memberHex);
+  const representative = hexToRgb(representativeHex);
+  const target = hexToRgb(targetHex);
+  if (!member || !representative || !target) return targetHex;
 
-export const findClosestColor = (pixel: ColorRGB, palette: PaletteColor[], coreWeight: number = 1.0): PaletteColor => {
-  if (palette.length === 0) return { r: 0, g: 0, b: 0, hex: '#000000', id: 'default' };
+  // Transfer the HSL offset from the representative to the target. This
+  // keeps a fold's relative saturation and lightness while preserving the
+  // target hue, which produced the most natural result on real wavy flags.
+  const m = rgbToHsl(member.r, member.g, member.b);
+  const r = rgbToHsl(representative.r, representative.g, representative.b);
+  const tHsl = rgbToHsl(target.r, target.g, target.b);
 
-  let minDistanceSq = Infinity;
-  let closestColor = palette[0];
-  const { r, g, b } = pixel;
+  const hue = m.s >= 5 && r.s >= 5
+    ? shiftHue(tHsl.h, getHueDifference(r.h, m.h))
+    : tHsl.h;
+  const saturation = Math.max(0, Math.min(100, tHsl.s + (m.s - r.s)));
+  const lightness = Math.max(0, Math.min(100, tHsl.l + (m.l - r.l)));
 
-  for (let i = 0; i < palette.length; i++) {
-    const color = palette[i];
-    const dr = r - color.r, dg = g - color.g, db = b - color.b;
-    // Fast perceptual weighting using integer approximation (base 1024)
-    let distSq = (dr * dr * 306 + dg * dg * 601 + db * db * 117) >> 10;
-
-    if (color.id.startsWith('group-')) {
-      distSq *= (coreWeight * coreWeight);
-    }
-
-    if (distSq < minDistanceSq) {
-      minDistanceSq = distSq;
-      closestColor = color;
-    }
-  }
-  return closestColor;
-};
-
-export const blendColors = (c1: ColorRGB, c2: ColorRGB, ratio: number): ColorRGB => {
-  return {
-    r: Math.round(c1.r + (c2.r - c1.r) * ratio),
-    g: Math.round(c1.g + (c2.g - c1.g) * ratio),
-    b: Math.round(c1.b + (c2.b - c1.b) * ratio),
-  };
+  const rgb = hexToRgb(hslToHex(hue, saturation, lightness))!;
+  return rgbToHex(rgb.r, rgb.g, rgb.b);
 };
 
 export const applyMedianFilter = (imageData: ImageData, radius: number = 1): ImageData => {
@@ -268,7 +266,6 @@ export const applyMedianFilter = (imageData: ImageData, radius: number = 1): Ima
   const output = new ImageData(new Uint8ClampedArray(data), width, height);
   const outData = output.data;
   const windowSize = (2 * radius + 1) ** 2;
-  const mid = Math.floor(windowSize / 2);
 
   // Reusable arrays to avoid allocation in loop
   const rs = new Uint8Array(windowSize);
@@ -318,7 +315,10 @@ export const applyMedianFilter = (imageData: ImageData, radius: number = 1): Ima
 };
 
 export interface ExtractionResult {
+  /** Significant groups, filtered and sorted for the UI. */
   groups: ColorGroup[];
+  /** Every grouped color, including groups below the UI threshold. */
+  allGroups: ColorGroup[];
   totalSamples: number;
 }
 
@@ -327,8 +327,15 @@ export const extractColorGroups = (imageData: ImageData, distanceThreshold: numb
   const frequencyMap: Record<string, number> = {};
   let totalSamples = 0;
 
+  // Ignore near-invisible pixels. Transparent PNGs frequently store
+  // arbitrary RGB (often 0,0,0) in their alpha=0 pixels; counting those
+  // creates a phantom black group that can dominate the palette.
+  const ALPHA_THRESHOLD = 8;
+
   const step = Math.max(1, Math.floor((imageData.width * imageData.height) / 50000)) * 4;
   for (let i = 0; i < data.length; i += step) {
+    if (data[i + 3] < ALPHA_THRESHOLD) continue;
+
     const r = data[i];
     const g = data[i + 1];
     const b = data[i + 2];
@@ -340,55 +347,12 @@ export const extractColorGroups = (imageData: ImageData, distanceThreshold: numb
   return processFrequencyMap(frequencyMap, totalSamples, distanceThreshold);
 };
 
-export const extractSvgColors = (svgContent: string, distanceThreshold: number = 15): ExtractionResult => {
-  const frequencyMap: Record<string, number> = {};
-  let totalSamples = 0;
-
-  // 1. Find all Hex colors
-  const hexRegex = /#(?:[0-9a-fA-F]{3}){1,2}\b/g;
-  let match;
-  while ((match = hexRegex.exec(svgContent)) !== null) {
-    let hex = match[0].toLowerCase();
-    if (hex.length === 4) { // #abc -> #aabbcc
-      hex = '#' + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
-    }
-    frequencyMap[hex] = (frequencyMap[hex] || 0) + 1;
-    totalSamples++;
-  }
-
-  // 2. Find all rgb colors
-  const rgbRegex = /rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g;
-  while ((match = rgbRegex.exec(svgContent)) !== null) {
-    const hex = rgbToHex(parseInt(match[1]), parseInt(match[2]), parseInt(match[3]));
-    frequencyMap[hex] = (frequencyMap[hex] || 0) + 1;
-    totalSamples++;
-  }
-
-  // 3. Find named colors
-  const nameToHex: Record<string, string> = {};
-  for (const [hex, name] of Object.entries(HTML_COLORS)) {
-    nameToHex[name.toLowerCase()] = hex;
-  }
-
-  const colorAttrRegex = /(?:fill|stroke|stop-color|color)\s*[:=]\s*["']?([a-zA-Z]+)["']?/g;
-  while ((match = colorAttrRegex.exec(svgContent)) !== null) {
-    const name = match[1].toLowerCase();
-    if (nameToHex[name]) {
-      const hex = nameToHex[name];
-      frequencyMap[hex] = (frequencyMap[hex] || 0) + 1;
-      totalSamples++;
-    }
-  }
-
-  // For SVGs, we use the configurable distance threshold
-  return processFrequencyMap(frequencyMap, totalSamples, distanceThreshold);
-};
-
-const processFrequencyMap = (frequencyMap: Record<string, number>, totalSamples: number, distanceThreshold: number): ExtractionResult => {
-  const sortedColors = Object.entries(frequencyMap)
-    .sort(([, a], [, b]) => b - a)
-    .map(([hex, count]) => ({ hex, rgb: hexToRgb(hex)!, count }));
-
+const buildGroups = (
+  colors: ColorInstance[],
+  totalSamples: number,
+  distanceThreshold: number
+): { groups: ColorGroup[]; allGroups: ColorGroup[]; totalSamples: number } => {
+  const sortedColors = [...colors].sort((a, b) => b.count - a.count);
   const groups: ColorGroup[] = [];
 
   for (const item of sortedColors) {
@@ -404,135 +368,69 @@ const processFrequencyMap = (frequencyMap: Record<string, number>, totalSamples:
 
     if (!placed) {
       groups.push({
-        id: `group-${Math.random().toString(36).substr(2, 5)}`,
+        // Stable id based on the most frequent color in the group. Regrouping
+        // with the same input therefore preserves ids and user overrides.
+        id: `group-${item.hex.slice(1)}`,
         members: [item],
         totalCount: item.count
       });
     }
   }
 
-  // Post-process groups to calculate percentages and representative scores
+  // Post-process groups to calculate percentages and representative scores.
   for (const group of groups) {
-    // Calculate percentages
     for (const member of group.members) {
       member.percentage = (member.count / group.totalCount) * 100;
     }
 
-    // Calculate representative score for each member
-    // Score = Sum over all members j of (member[j].count / (1 + distance_ij))
+    // Score = Sum over all members j of (member[j].count / (1 + distance_ij)).
+    // This favors dense areas and high frequency.
     for (let i = 0; i < group.members.length; i++) {
       let score = 0;
       const mI = group.members[i];
       for (let j = 0; j < group.members.length; j++) {
         const mJ = group.members[j];
         const dist = getColorDistance(mI.rgb, mJ.rgb);
-        // We use a weighted contribution: frequency of j weighted by proximity to i
-        // This favors dense areas and high frequency.
         score += mJ.count / (1 + dist);
       }
       mI.score = score;
     }
 
-    // Sort members by score descending
     group.members.sort((a, b) => (b.score || 0) - (a.score || 0));
   }
 
+  const allGroups = [...groups].sort((a, b) => b.totalCount - a.totalCount);
   const minFrequency = totalSamples * 0.01;
-  const filteredGroups = groups
-    .filter(g => g.totalCount > minFrequency)
-    .sort((a, b) => b.totalCount - a.totalCount);
   return {
-    groups: filteredGroups,
-    totalSamples
+    groups: allGroups.filter((group) => group.totalCount > minFrequency),
+    allGroups,
+    totalSamples,
   };
 };
 
-export const recolorSvg = (
-  svgContent: string,
-  colorGroups: ColorGroup[],
-  colorOverrides: Record<string, string>,
-  tintOverrides?: Record<string, TintSettings>
-): string => {
-  // Create a mapping from any found color string to its new target hex
-  const colorToTarget: Record<string, string> = {};
-  // For tint mode, we also need to track which group each color belongs to
-  const colorToGroupInfo: Record<string, { baseHue: number, tint: TintSettings }> = {};
-
-  for (const group of colorGroups) {
-    // 1. Palette Override
-    const target = colorOverrides[group.id];
-    if (target) {
-      for (const member of group.members) {
-        colorToTarget[member.hex.toLowerCase()] = target;
-      }
-    }
-
-    // 2. Tint Override
-    if (tintOverrides) {
-      const tint = tintOverrides[group.id];
-      if (tint !== undefined) {
-        const baseHue = group.baseHue ?? calculateGroupBaseHue(group.members);
-        for (const member of group.members) {
-          colorToGroupInfo[member.hex.toLowerCase()] = { baseHue, tint };
-        }
-      }
-    }
-  }
-
-  // Helper to apply transformation based on mode
-  const transformColor = (hex: string): string => {
-    const lowerHex = hex.toLowerCase();
-
-    // 1. Apply Palette Override
-    // If a manual override exists (or a synced tint override), use it directly.
-    // This prevents double-tinting since the override already contains the tinted color.
-    if (colorToTarget[lowerHex]) {
-      return colorToTarget[lowerHex];
-    }
-
-    // 2. Apply Tint Override
-    const groupInfo = colorToGroupInfo[lowerHex];
-    if (groupInfo) {
-      return applyTintToHex(hex, groupInfo.baseHue, groupInfo.tint);
-    }
-
-    return hex;
-  };
-
-  // Replace hex colors
-  let newSvg = svgContent.replace(/#(?:[0-9a-fA-F]{3}){1,2}\b/g, (match) => {
-    let hex = match.toLowerCase();
-    if (hex.length === 4) {
-      hex = '#' + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
-    }
-    return transformColor(hex);
-  });
-
-  // Replace rgb colors
-  newSvg = newSvg.replace(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/g, (match, r, g, b) => {
-    const hex = rgbToHex(parseInt(r), parseInt(g), parseInt(b));
-    return transformColor(hex);
-  });
-
-  // Replace named colors
-  const nameToHex: Record<string, string> = {};
-  for (const [hex, name] of Object.entries(HTML_COLORS)) {
-    nameToHex[name.toLowerCase()] = hex;
-  }
-
-  newSvg = newSvg.replace(/((?:fill|stroke|stop-color|color)\s*[:=]\s*["']?)([a-zA-Z]+)(["']?)/g, (match, prefix, name, suffix) => {
-    const hex = nameToHex[name.toLowerCase()];
-    if (hex) {
-      const transformed = transformColor(hex);
-      if (transformed !== hex) {
-        return prefix + transformed + suffix;
-      }
-    }
-    return match;
-  });
-
-  return newSvg;
+const processFrequencyMap = (
+  frequencyMap: Record<string, number>,
+  totalSamples: number,
+  distanceThreshold: number
+): ExtractionResult => {
+  const colors = Object.entries(frequencyMap).map(([hex, count]) => ({
+    hex,
+    rgb: hexToRgb(hex)!,
+    count,
+  }));
+  return buildGroups(colors, totalSamples, distanceThreshold);
 };
+
+/**
+ * Re-group an existing flat color list without re-reading the image. This is
+ * used when the grouping slider changes so manual edits and object URLs are
+ * not thrown away.
+ */
+export const groupColorInstances = (
+  colors: ColorInstance[],
+  totalSamples: number,
+  distanceThreshold: number
+): ExtractionResult => buildGroups(colors, totalSamples, distanceThreshold);
 
 export const HTML_COLORS: Record<string, string> = {
   "#f0f8ff": "AliceBlue", "#faebd7": "AntiqueWhite", "#00ffff": "Aqua", "#7fffd4": "Aquamarine", "#f0ffff": "Azure",

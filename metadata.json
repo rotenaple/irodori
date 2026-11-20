@@ -1,5 +1,5 @@
 {
   "name": "Irodori",
-  "description": "",
+  "description": "Browser-based flag and image recoloring with palette grouping, tinting, SVG support, and pixel-art export.",
   "requestFramePermissions": []
 }

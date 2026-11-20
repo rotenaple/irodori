@@ -6,38 +6,14 @@
  */
 
 import { hslToRgb } from './colorUtils';
-
-// Perceptual hue correction functions (copied from ColorPickerModal)
-const perceptualToHue = (t: number): number => {
-  if (t < 0.15) return t / 0.15 * 45;
-  if (t < 0.30) return 45 + (t - 0.15) / 0.15 * 30;
-  if (t < 0.45) return 75 + (t - 0.30) / 0.15 * 75;
-  if (t < 0.60) return 150 + (t - 0.45) / 0.15 * 50;
-  if (t < 0.80) return 200 + (t - 0.60) / 0.20 * 80;
-  return 280 + (t - 0.80) / 0.20 * 80;
-};
-
-// Lightness curve parameters
-const GAMMA_LIGHT = 0.7;
-const GAMMA_DARK = 0.5;
-
-const yToLightness = (yRatio: number): number => {
-  if (yRatio <= 0.5) {
-    return 100 - 50 * Math.pow(yRatio * 2, GAMMA_LIGHT);
-  } else {
-    return 50 * Math.pow((1 - yRatio) * 2, GAMMA_DARK);
-  }
-};
+import { perceptualToHue, yToLightness } from './colorPickerCurves';
 
 // Cache storage
-let hueLightnessCache: Map<number, ImageData> = new Map();
-let saturationCache: Map<string, ImageData> = new Map();
+const hueLightnessCache: Map<number, ImageData> = new Map();
 
 // Pre-bake configuration
 const CACHE_WIDTH = 400;
 const CACHE_HEIGHT = 100;
-const SAT_CACHE_WIDTH = 24;
-const SAT_CACHE_HEIGHT = 100;
 
 /**
  * Generate Hue×Lightness gradient ImageData at a specific saturation
@@ -124,7 +100,7 @@ export function getCachedHueLightnessGradients(
 /**
  * Pre-warm the cache on module load
  */
-export function prewarmCache(): void {
+function prewarmCache(): void {
   // Pre-generate both saturated and grayscale gradients
   getCachedHueLightnessGradients(CACHE_WIDTH, CACHE_HEIGHT);
 }
@@ -132,25 +108,16 @@ export function prewarmCache(): void {
 /**
  * Clear all cached gradients (useful for memory cleanup)
  */
-export function clearCache(): void {
-  hueLightnessCache.clear();
-  saturationCache.clear();
-}
-
 /**
  * Create a data URL from ImageData for use as CSS background
  */
-export function imageDataToDataURL(imageData: ImageData): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = imageData.width;
-  canvas.height = imageData.height;
-  const ctx = canvas.getContext('2d')!;
-  ctx.putImageData(imageData, 0, 0);
-  return canvas.toDataURL('image/png');
-}
-
 // Auto-prewarm cache when module is imported
 if (typeof window !== 'undefined') {
-  // Defer prewarming to avoid blocking initial render
-  requestIdleCallback?.(() => prewarmCache()) ?? setTimeout(prewarmCache, 100);
+  // Defer prewarming to avoid blocking initial render. Optional chaining on
+  // an undeclared global still throws, so check with typeof first.
+  if (typeof globalThis.requestIdleCallback === 'function') {
+    globalThis.requestIdleCallback(() => prewarmCache());
+  } else {
+    setTimeout(prewarmCache, 100);
+  }
 }
