@@ -6,7 +6,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Irodori</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-    <script src="https://cdn.tailwindcss.com"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -101,24 +100,46 @@
         .animate-pulse-fast {
             animation: pulse-fast 0.6s cubic-bezier(0.4, 0, 0.6, 1) infinite;
         }
-    </style>
 
-    <script type="importmap">
-{
-  "imports": {
-    "react": "https://esm.sh/react@^19.2.3",
-    "react/": "https://esm.sh/react@^19.2.3/",
-    "react-dom/": "https://esm.sh/react-dom@^19.2.3/",
-    "vite": "https://esm.sh/vite@^7.3.0",
-    "@vitejs/plugin-react": "https://esm.sh/@vitejs/plugin-react@^5.1.2"
-  }
-}
-</script>
-  <script type="module" crossorigin src="./assets/index-Dh9tfCRg.js"></script>
+        .bg-dots {
+            background-image: radial-gradient(rgba(0, 0, 0, 0.08) 1px, transparent 1px);
+            background-size: 16px 16px;
+        }
+
+        .scrollbar-thin::-webkit-scrollbar {
+            width: 6px;
+            height: 6px;
+        }
+
+        @keyframes enter {
+            from {
+                opacity: 0;
+                transform: scale(0.98);
+            }
+
+            to {
+                opacity: 1;
+                transform: scale(1);
+            }
+        }
+
+        .animate-in {
+            animation: enter 0.18s ease-out;
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            .animate-in,
+            .animate-pulse-fast {
+                animation: none;
+            }
+        }
+    </style>
+  <script type="module" crossorigin src="./assets/index-Q5oevwSh.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-z1oC6vZQ.css">
 </head>
 
 <body>
-    <div id="root"></div>
+    <div id="root"></div>
 </body>
 
 </html>
