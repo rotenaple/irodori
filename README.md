@@ -41,6 +41,15 @@ The quality plan and test strategy live in [docs/quality-plan.md](docs/quality-p
 3. **Tweak quality**: Optional controls for denoising, edge protection, smoothing, and scaling (NationStates-friendly sizes for raster images). SVGs keep their vector resolution and skip post-processing.
 4. **Process & export**: Press **Apply** to recolor. When finished, download a PNG (raster) or SVG (vector) version with the updated palette.
 
+## Reporting an issue
+
+Turn on **Debug** in the header (or open the app with `?debug=1`), reproduce the
+problem, then press **Export config**. The downloaded `.json` contains the exact
+worker parameters, the full group/region state, and the source image itself.
+Attach it to the issue report — a maintainer can press **Load config** to replay
+the exact session and get a pixel-identical output. See
+[docs/debug-mode.md](docs/debug-mode.md) for details.
+
 ## Notes
 
 - Recoloring can be disabled if you only want cleanup/upscaling on raster images.
