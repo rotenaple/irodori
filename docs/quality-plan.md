@@ -831,7 +831,7 @@ Measured on the committed fixtures (`extractFeatures` + merge; regions exclude b
 | red cross | 28 features | 16 parts |
 | flat flag | 4 features | 4 unchanged quadrants |
 
-Tests: 191 unit/property/integration tests and 31 Playwright tests pass. The new E2E test
+Tests: 192 unit/property/integration tests and 31 Playwright tests pass. The new E2E test
 `one click on an auto-detected part recolours only that part` proves the hair can be split into a
 new group and turned green while the face and same-coloured background keep their pixels. The
 palette-edge guard still passes at 1X (exact target pixels >20k, intermediate <8k).
