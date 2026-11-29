@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeImageStyle, suggestRecolorMode } from '../../utils/imageStyle';
+import { analyzeImageStyle, suggestFeatureTolerance, suggestRecolorMode } from '../../utils/imageStyle';
 
 function imageFrom(pixels: (x: number, y: number) => [number, number, number], w = 32, h = 32): ImageData {
   const data = new Uint8ClampedArray(w * h * 4);
@@ -68,5 +68,19 @@ describe('image style / mode suggestion', () => {
     expect(style.uniqueRatio).toBeLessThan(0.005);
     expect(style.edgeDensity).toBeLessThan(0.02);
     expect(suggestRecolorMode(style)).toBe('palette');
+  });
+
+  it('gives flat art a tight feature tolerance and shaded art a wider one', () => {
+    const flat = analyzeImageStyle(imageFrom(
+      (x, y) => (x < 16 ? (y < 16 ? [255, 0, 0] : [0, 255, 0]) : (y < 16 ? [0, 0, 255] : [255, 255, 255]))
+    ));
+    const shaded = analyzeImageStyle(imageFrom((x, y) => {
+      const value = Math.round(((x + y) / 62) * 255);
+      return [value, (value * 2) % 256, 255 - value];
+    }));
+
+    expect(suggestFeatureTolerance(flat)).toBe(16);
+    expect(suggestFeatureTolerance(shaded)).toBeGreaterThan(18);
+    expect(suggestFeatureTolerance(shaded)).toBeLessThanOrEqual(22);
   });
 });

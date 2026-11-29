@@ -424,6 +424,9 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
                 <div key={featureId} className="relative">
                   <button
                     data-testid="group-feature-chip"
+                    data-feature-id={feature.id}
+                    data-mean-hex={feature.meanHex}
+                    data-pixel-count={feature.pixelCount}
                     draggable
                     onDragStart={(event) => {
                       event.stopPropagation();

@@ -75,3 +75,17 @@ export function suggestRecolorMode(style: ImageStyle): RecolorMode {
   const flatEdges = style.edgeDensity < 0.02;
   return flatColours && flatEdges ? 'palette' : 'tint';
 }
+
+/**
+ * Distance budget for growing one auto-detected part. Flat art needs only
+ * enough room to absorb antialiasing (~16); shaded artwork needs ~20 before
+ * highlights and shadows stop splitting a part. Above ~22 hair starts merging
+ * into skin, so the range is deliberately narrow.
+ */
+export function suggestFeatureTolerance(style: ImageStyle): number {
+  // A low unique-colour ratio identifies flat art even when a small image has
+  // proportionally many edge pixels. Its parts are already separated by exact
+  // fills, so a tight budget avoids merging adjacent palette colours.
+  if (style.uniqueRatio < 0.02) return 16;
+  return Math.max(16, Math.min(22, Math.round(16 + (style.meanGradient - 2) * 0.3)));
+}

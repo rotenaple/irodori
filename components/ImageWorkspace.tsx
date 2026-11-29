@@ -95,7 +95,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const targetPosRef = useRef<{ x: number, y: number } | null>(null);
   const currentPosRef = useRef<{ x: number, y: number } | null>(null);
   const rafRef = useRef<number | null>(null);
-  const selectionToolRef = useRef<SelectionTool>('pan');
+  const selectionToolRef = useRef<SelectionTool>('select');
 
   const [layoutDims, setLayoutDims] = useState<{ width: number, height: number } | null>(null);
   const [activeImageDims, setActiveImageDims] = useState<{ width: number, height: number } | null>(null);
@@ -391,9 +391,15 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   // The analysis worker supplies a label map giving the region under every
   // source pixel. Selection works on whole regions, so a rough stroke snaps to
   // the actual shapes in the image instead of painting an imprecise circle.
-  const [selectionTool, setSelectionTool] = useState<SelectionTool>('pan');
-  useEffect(() => { selectionToolRef.current = selectionTool; }, [selectionTool]);
+  const [selectionTool, setSelectionTool] = useState<SelectionTool>('select');
+  useEffect(() => {
+    selectionToolRef.current = selectionTool;
+    // The magnifier belongs to the inspect tool; a stale one would intercept
+    // part clicks after switching back to select.
+    if (selectionTool !== 'pan') setMagnifierPos(null);
+  }, [selectionTool]);
   const [hitRadius, setHitRadius] = useState(6);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [showAdjustHelp, setShowAdjustHelp] = useState(false);
   const [targetGroupId, setTargetGroupId] = useState('');
   const [selectedLabels, setSelectedLabels] = useState<Set<number>>(() => new Set());
@@ -435,11 +441,11 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   // All selection state belongs to the current image, not the component
   // lifetime. Without this, labels from the previous image indexed into the
   // new region array and a paint tool stayed active for SVG (where it was
-  // impossible to switch back to pan).
+  // impossible to switch back to select).
   useEffect(() => {
     setSelectedLabels(new Set());
     setHoveredLabel(null);
-    setSelectionTool('pan');
+    setSelectionTool('select');
     setMagnifierPos(null);
     detailMaskRef.current?.fill(0);
     setDetailVersion((version) => version + 1);
@@ -796,161 +802,218 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
       {image && !isSvg && (
         <div
-          className={`flex flex-wrap items-center gap-1 md:gap-2 px-1 py-1 md:py-2 border-b border-ink/5 transition-opacity ${activeTab === 'processed' ? 'opacity-40 pointer-events-none' : ''}`}
+          className={`flex flex-col gap-1.5 px-1 py-1 md:py-1.5 border-b border-ink/5 transition-opacity ${activeTab === 'processed' ? 'opacity-40 pointer-events-none' : ''}`}
           data-testid="selection-toolbar"
+          data-selection-tool={selectionTool}
         >
-          <span className="text-2xs font-bold uppercase tracking-widest text-slate-400">Adjust</span>
-          <button
-            data-testid="adjust-help-toggle"
-            aria-label="How Adjust works"
-            title="How Adjust works"
-            onClick={() => setShowAdjustHelp((value) => !value)}
-            className={`w-6 h-6 rounded-full border text-2xs font-bold ${showAdjustHelp ? 'bg-ink text-white border-ink' : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'}`}
-          >
-            ?
-          </button>
-          <div className="flex bg-panel p-0.5 rounded-lg gap-0.5">
-            {([
-              ['pan', 'Move / inspect', 'fa-arrows-up-down-left-right'],
-              ['select', 'Pick whole shape', 'fa-hand-pointer'],
-              ['brush', 'Brush over shapes', 'fa-paintbrush'],
-              ['detail', 'Paint individual pixels (including unassigned ones)', 'fa-pen'],
-              ['unassigned', 'Select unassigned pixels under cursor', 'fa-wand-magic-sparkles'],
-              ['eraser', 'Erase from selection', 'fa-eraser'],
-            ] as const).map(([value, label, icon]) => (
-              <button
-                key={value}
-                data-testid={`selection-tool-${value}`}
-                title={label}
-                aria-label={label}
-                aria-pressed={selectionTool === value}
-                onClick={() => {
-                  setSelectionTool(value);
-                  if (value !== 'pan') setMagnifierPos(null);
-                }}
-                className={`px-2 py-1.5 rounded-md text-xs transition-all ${selectionTool === value ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:bg-black/5'}`}
-              >
-                <i className={`fa-solid ${icon}`}></i>
-              </button>
-            ))}
-          </div>
-          <label
-            className="flex items-center gap-1 text-2xs font-bold uppercase tracking-wide text-slate-500"
-            title={selectionTool === 'unassigned'
-              ? 'How similar a leftover pixel must be to the clicked one for the wand to spread.'
-              : selectionTool === 'detail'
-                ? 'Radius of the pixel brush.'
-                : 'How far a stroke reaches to find a shape. It never changes shape boundaries.'}
-          >
-            {selectionTool === 'unassigned' ? 'Colour match'
-              : selectionTool === 'detail' ? 'Brush size'
-                : 'Hit radius'}
-            <input
-              data-testid="brush-size"
-              type="number"
-              min={2}
-              max={32}
-              value={hitRadius}
-              onChange={(event) => setHitRadius(Math.max(2, Math.min(32, Number(event.target.value) || 2)))}
-              className="w-12 border border-slate-200 rounded-md text-center py-1 text-xs"
-            />
-          </label>
-          <span data-testid="tolerance-hint" className="hidden md:inline text-2xs text-slate-400 max-w-[190px] leading-tight">
-            {selectionTool === 'unassigned'
-              ? 'Higher = spreads through more varied texture'
-              : selectionTool === 'detail'
-                ? 'Bigger circle of raw pixels per stroke'
-                : 'Bigger = easier to catch thin shapes'}
-          </span>
-          <select
-            data-testid="selection-group"
-            aria-label="Target group for selection"
-            value={targetGroupId}
-            onChange={(event) => setTargetGroupId(event.target.value)}
-            className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[150px]"
-          >
-            {colorGroups.map((group) => (
-              <option key={group.id} value={group.id}>{group.id}</option>
-            ))}
-          </select>
-          <button
-            data-testid="selection-similar"
-            onClick={selectSimilar}
-            disabled={selectionCount === 0}
-            title="Select every shape belonging to the same colour groups"
-            className="px-2 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-2xs font-bold uppercase tracking-widest disabled:opacity-30 hover:bg-black/5"
-          >
-            Similar
-          </button>
-          <button
-            data-testid="selection-assign"
-            onClick={() => commitSelection('assign')}
-            disabled={selectionCount === 0 || !targetGroupId}
-            className="px-3 py-1.5 rounded-lg bg-ink text-white text-2xs font-bold uppercase tracking-widest disabled:opacity-30"
-          >
-            Assign
-          </button>
-          <button
-            data-testid="selection-new-group"
-            onClick={() => commitSelection('new')}
-            disabled={selectionCount === 0}
-            className="px-3 py-1.5 rounded-lg bg-accent text-white text-2xs font-bold uppercase tracking-widest disabled:opacity-30"
-          >
-            New group
-          </button>
-          <button
-            data-testid="selection-clear"
-            onClick={clearSelection}
-            disabled={selectionCount === 0}
-            className="px-2 py-1.5 rounded-lg text-slate-500 text-2xs font-bold uppercase tracking-widest disabled:opacity-30 hover:bg-black/5"
-          >
-            <i className="fa-solid fa-xmark"></i>
-          </button>
-          {selectionCount > 0 && (
-            <span data-testid="selection-count" className="font-mono text-2xs text-accent font-bold">
-              {selectionCount} px · {selectedRegions.length} {selectedRegions.length === 1 ? 'shape' : 'shapes'}
-            </span>
-          )}
-          {hoveredRegion && selectionTool !== 'pan' && (
-            <span data-testid="hovered-region" className="font-mono text-2xs text-slate-500">
-              Hover: {hoveredRegion.id} · {hoveredRegion.pixelCount}px
-            </span>
-          )}
-          {regions.length > 0 && (
-            <select
-              data-testid="region-picker"
-              aria-label="Select a detected region"
-              defaultValue=""
-              onChange={(event) => {
-                const region = regions.find((candidate) => candidate.id === event.target.value);
-                const index = region ? regions.indexOf(region) : -1;
-                if (index >= 0) selectRegionByOrdinal(region!.label ?? index + 1, false);
-              }}
-              className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[190px]"
+          <div className="flex flex-wrap items-center gap-1 md:gap-2">
+            <span className="text-2xs font-bold uppercase tracking-widest text-slate-400">Parts</span>
+            <button
+              data-testid="adjust-help-toggle"
+              aria-label="How parts work"
+              title="How parts work"
+              onClick={() => setShowAdjustHelp((value) => !value)}
+              className={`w-6 h-6 rounded-full border text-2xs font-bold ${showAdjustHelp ? 'bg-ink text-white border-ink' : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'}`}
             >
-              <option value="">{regions.length} shapes — pick…</option>
-              {regionOptions.map((region) => (
-                <option key={region.id} value={region.id}>
-                  {region.id} · {region.colorGroupId} · {region.pixelCount}px
-                </option>
+              ?
+            </button>
+            <div className="flex bg-panel p-0.5 rounded-lg gap-0.5">
+              {([
+                ['select', 'Click a whole detected part', 'fa-hand-pointer'],
+                ['pan', 'Move / inspect', 'fa-arrows-up-down-left-right'],
+              ] as const).map(([value, label, icon]) => (
+                <button
+                  key={value}
+                  data-testid={`selection-tool-${value}`}
+                  title={label}
+                  aria-label={label}
+                  aria-pressed={selectionTool === value}
+                  onClick={() => {
+                    setSelectionTool(value);
+                    if (value !== 'pan') setMagnifierPos(null);
+                  }}
+                  className={`px-2 py-1.5 rounded-md text-xs transition-all ${selectionTool === value ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:bg-black/5'}`}
+                >
+                  <i className={`fa-solid ${icon}`}></i>
+                </button>
               ))}
-              {regionOptions.length < regions.length && (
-                <option value="" disabled>… {regions.length - regionOptions.length} more (sorted by size)</option>
+            </div>
+            <button
+              data-testid="selection-advanced-toggle"
+              aria-expanded={showAdvanced}
+              onClick={() => {
+                const next = !showAdvanced;
+                setShowAdvanced(next);
+                if (!next && selectionTool !== 'select' && selectionTool !== 'pan') {
+                  setSelectionTool('select');
+                }
+              }}
+              className={`px-2 py-1.5 rounded-lg border text-2xs font-bold uppercase tracking-widest transition-all ${showAdvanced ? 'bg-ink text-white border-ink' : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'}`}
+            >
+              <i className="fa-solid fa-sliders mr-1"></i>
+              Correct
+            </button>
+
+            {selectionCount === 0 && (
+              <span className="text-2xs text-slate-400 leading-tight">
+                Click a part to select it. Shift-click adds more.
+              </span>
+            )}
+
+            {selectionCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1 md:gap-1.5 md:ml-auto">
+                <span data-testid="selection-count" className="font-mono text-2xs text-accent font-bold">
+                  {selectionCount.toLocaleString()} px · {selectedRegions.length} {selectedRegions.length === 1 ? 'part' : 'parts'}
+                </span>
+                <button
+                  data-testid="selection-similar"
+                  onClick={selectSimilar}
+                  title="Add every part in the same colour group"
+                  className="px-2 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-2xs font-bold uppercase tracking-widest hover:bg-black/5"
+                >
+                  Similar
+                </button>
+                <select
+                  data-testid="selection-group"
+                  aria-label="Target group for selection"
+                  value={targetGroupId}
+                  onChange={(event) => setTargetGroupId(event.target.value)}
+                  className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[190px]"
+                >
+                  {colorGroups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.id.replace(/^group-/, '#')} · {group.featureIds?.length ?? 0} part{(group.featureIds?.length ?? 0) === 1 ? '' : 's'}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  data-testid="selection-assign"
+                  onClick={() => commitSelection('assign')}
+                  disabled={!targetGroupId}
+                  className="px-3 py-1.5 rounded-lg bg-ink text-white text-2xs font-bold uppercase tracking-widest disabled:opacity-30"
+                >
+                  Assign
+                </button>
+                <button
+                  data-testid="selection-new-group"
+                  onClick={() => commitSelection('new')}
+                  className="px-3 py-1.5 rounded-lg bg-accent text-white text-2xs font-bold uppercase tracking-widest"
+                >
+                  New group
+                </button>
+                <button
+                  data-testid="selection-clear"
+                  onClick={clearSelection}
+                  className="px-2 py-1.5 rounded-lg text-slate-500 text-2xs font-bold uppercase tracking-widest hover:bg-black/5"
+                >
+                  <i className="fa-solid fa-xmark"></i>
+                </button>
+              </div>
+            )}
+
+            {hoveredRegion && selectionTool !== 'pan' && (
+              <span data-testid="hovered-region" className="font-mono text-2xs text-slate-500">
+                Hover: {hoveredRegion.id.startsWith('region-feature-') ? `Part ${hoveredRegion.id.slice('region-feature-'.length)}` : 'Custom part'} · {hoveredRegion.pixelCount.toLocaleString()} px
+              </span>
+            )}
+          </div>
+
+          {showAdvanced && (
+            <div
+              data-testid="selection-advanced"
+              className="flex flex-wrap items-center gap-1 md:gap-2 rounded-lg bg-panel/60 p-1.5"
+            >
+              <div className="flex bg-white p-0.5 rounded-lg gap-0.5">
+                {([
+                  ['brush', 'Brush over parts', 'fa-paintbrush'],
+                  ['detail', 'Paint individual pixels (including unassigned ones)', 'fa-pen'],
+                  ['unassigned', 'Select unassigned pixels under cursor', 'fa-wand-magic-sparkles'],
+                  ['eraser', 'Erase from selection', 'fa-eraser'],
+                ] as const).map(([value, label, icon]) => (
+                  <button
+                    key={value}
+                    data-testid={`selection-tool-${value}`}
+                    title={label}
+                    aria-label={label}
+                    aria-pressed={selectionTool === value}
+                    onClick={() => {
+                      setSelectionTool(value);
+                      setMagnifierPos(null);
+                    }}
+                    className={`px-2 py-1.5 rounded-md text-xs transition-all ${selectionTool === value ? 'bg-ink text-white shadow-sm' : 'text-slate-500 hover:bg-black/5'}`}
+                  >
+                    <i className={`fa-solid ${icon}`}></i>
+                  </button>
+                ))}
+              </div>
+              <label
+                className="flex items-center gap-1 text-2xs font-bold uppercase tracking-wide text-slate-500"
+                title={selectionTool === 'unassigned'
+                  ? 'How similar a leftover pixel must be to the clicked one for the wand to spread.'
+                  : selectionTool === 'detail'
+                    ? 'Radius of the pixel brush.'
+                    : 'How far a stroke reaches to find a part.'}
+              >
+                {selectionTool === 'unassigned' ? 'Colour match'
+                  : selectionTool === 'detail' ? 'Brush size'
+                    : 'Hit radius'}
+                <input
+                  data-testid="brush-size"
+                  type="number"
+                  min={2}
+                  max={32}
+                  value={hitRadius}
+                  onChange={(event) => setHitRadius(Math.max(2, Math.min(32, Number(event.target.value) || 2)))}
+                  className="w-12 border border-slate-200 rounded-md text-center py-1 text-xs"
+                />
+              </label>
+              <span data-testid="tolerance-hint" className="hidden md:inline text-2xs text-slate-400 max-w-[190px] leading-tight">
+                {selectionTool === 'unassigned'
+                  ? 'Higher = spreads through more varied texture'
+                  : selectionTool === 'detail'
+                    ? 'Bigger circle of raw pixels per stroke'
+                    : 'Bigger = easier to catch thin parts'}
+              </span>
+              {regions.length > 0 && (
+                <select
+                  data-testid="region-picker"
+                  aria-label="Select a detected part"
+                  defaultValue=""
+                  onChange={(event) => {
+                    const region = regions.find((candidate) => candidate.id === event.target.value);
+                    const index = region ? regions.indexOf(region) : -1;
+                    if (index >= 0) selectRegionByOrdinal(region!.label ?? index + 1, false);
+                  }}
+                  className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[220px]"
+                >
+                  <option value="">{regions.length} parts — go to…</option>
+                  {regionOptions.map((region) => (
+                    <option key={region.id} value={region.id}>
+                      {region.id.replace(/^region-/, '')} · {region.colorGroupId.replace(/^group-/, '#')} · {region.pixelCount}px
+                    </option>
+                  ))}
+                  {regionOptions.length < regions.length && (
+                    <option value="" disabled>… {regions.length - regionOptions.length} more (sorted by size)</option>
+                  )}
+                </select>
               )}
-            </select>
+              <span className="text-2xs text-slate-400 leading-tight">
+                Only needed when auto-detection misses a part.
+              </span>
+            </div>
           )}
         </div>
       )}
 
       {showAdjustHelp && (
         <div data-testid="adjust-help" className="mx-1 mb-2 p-3 rounded-xl border border-slate-200 bg-white text-2xs text-slate-600 leading-relaxed shadow-sm">
-          <p className="font-bold uppercase tracking-widest text-ink mb-1">How Adjust works</p>
+          <p className="font-bold uppercase tracking-widest text-ink mb-1">How parts work</p>
           <ol className="list-decimal pl-4 space-y-1">
-            <li>Pick the parts to change: <b>Pick shape</b> clicks a whole detected part; <b>Brush</b> sweeps over several parts; <b>Detail</b> paints single pixels; <b>Unassigned</b> grabs leftover texture; <b>Eraser</b> removes from the selection.</li>
-            <li>Choose a target group in the dropdown. <b>Similar</b> adds other detected parts with the same colour.</li>
-            <li><b>Assign</b> moves the selected parts into that group (sharing its recolour). <b>New group</b> gives them their own target colour. Then press <b>Apply</b>.</li>
+            <li><b>Click a part</b> on the image. A whole detected area such as the hair, face or a shirt is selected. <b>Shift-click</b> adds more parts.</li>
+            <li><b>New group</b> gives the selected parts their own colour; or choose a group and press <b>Assign</b> to merge them into it.</li>
+            <li><b>Similar</b> adds every part that shares the colour group. Press <b>Apply</b> when done.</li>
           </ol>
-          <p className="mt-1.5 text-slate-500">The numeric control only changes how the current tool finds things — it never redraws shape boundaries. Shift-click toggles a shape in/out of the selection.</p>
+          <p className="mt-1.5 text-slate-500">Open <b>Correct</b> only when auto-detection missed something: brush, detail, unassigned and eraser edit the selection by hand.</p>
         </div>
       )}
 
@@ -1076,6 +1139,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
             {magnifierPos && magnifierCoords && (
               <div
+                data-testid="magnifier"
                 className={`pointer-events-auto border-4 border-white rounded-full shadow-2xl overflow-hidden bg-white transition-all ${magnifierPos.locked ? 'ring-4 ring-accent scale-105' : ''}`}
                 style={{
                   position: 'fixed',

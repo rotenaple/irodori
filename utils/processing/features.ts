@@ -1,4 +1,4 @@
-import type { ColorGroup, ImageFeature, RleSpan } from '../../types';
+import type { ColorGroup, ImageFeature, PixelRegion, RleSpan } from '../../types';
 import { hexToRgb, rgbToHex } from '../colorUtils';
 import { buildNearestColorLut, lookupNearestColor } from './nearestColorLut';
 import { perceptualDistSq } from './distance';
@@ -29,6 +29,11 @@ interface Region {
  * region growing. Highlight and shadow pixels of one part stay together,
  * giving a small set of meaningful parts rather than thousands of specks.
  *
+ * `tolerance` is a true perceptual distance (0-441), not a squared distance.
+ * The previous implementation compared it against `perceptualDistSq`, so the
+ * default of 20 was really a distance of ~4.5 and fragmented every shaded
+ * part into dozens of shards.
+ *
  * Uses shared typed buffers (never per-component JS arrays) so it also works
  * on multi-megapixel images without exhausting memory.
  */
@@ -44,6 +49,7 @@ export function extractFeatures(
   // revisit pixels forever. The returned map is 32-bit for the same reason.
   const workingLabels = new Uint32Array(pixelCount);
   if (pixelCount === 0) return { features: [] };
+  const toleranceSq = tolerance * tolerance;
 
   const stack = new Int32Array(pixelCount);
   const componentPixels = new Uint32Array(pixelCount);
@@ -60,7 +66,7 @@ export function extractFeatures(
     if (perceptualDistSq(
       data[neighbourOffset], data[neighbourOffset + 1], data[neighbourOffset + 2],
       sr, sg, sb
-    ) > tolerance) return;
+    ) > toleranceSq) return;
     workingLabels[neighbour] = nextLabel;
     stack[stackSize++] = neighbour;
   };
@@ -225,6 +231,323 @@ export function addRemnantFeatures(
     });
   }
   return result;
+}
+
+/**
+ * Turn the auto-detected parts into the spatial regions used by the processing
+ * worker. A part and a region are then the same object in the UI and in the
+ * output pipeline: clicking a part on the image selects exactly the pixels the
+ * worker will recolour, with no manual painting required.
+ *
+ * Remnant features are excluded because they aggregate every leftover pixel of
+ * a colour group into scattered spans; those pixels keep the normal colour
+ * lookup and the edge pipeline instead.
+ */
+export function buildFeatureRegions(
+  features: ImageFeature[],
+  width: number,
+  height: number
+): { regions: PixelRegion[]; labelMap: Uint32Array } {
+  const pixelCount = width * height;
+  const labelMap = new Uint32Array(pixelCount);
+  const realFeatures = features.filter(
+    (feature) => feature.groupId && !feature.id.startsWith('feature-remnant-')
+  );
+  if (realFeatures.length === 0) return { regions: [], labelMap };
+
+  const featureLabels = new Int32Array(pixelCount);
+  realFeatures.forEach((feature, index) => {
+    for (const span of feature.spans) {
+      const row = span.y * width;
+      for (let x = span.x0; x <= span.x1; x++) featureLabels[row + x] = index + 1;
+    }
+  });
+
+  // Antialiased pixels between two differently-coloured parts are boundary
+  // pixels, not part interiors. Leaving them out of the worker's region map
+  // lets the colour lookup and edge passes reconstruct them; putting them in
+  // a palette-mode region turned every edge ramp into a hard blend of the
+  // group targets. Boundaries between features of the *same* group stay in
+  // the region, because recolouring that group is meant to cover both.
+  const boundary = new Uint8Array(pixelCount);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const index = row + x;
+      const label = featureLabels[index];
+      if (label === 0) continue;
+      const groupId = realFeatures[label - 1].groupId;
+      let isBoundary = false;
+      if (x > 0) {
+        const neighbour = featureLabels[index - 1];
+        if (neighbour === 0 || realFeatures[neighbour - 1].groupId !== groupId) isBoundary = true;
+      }
+      if (!isBoundary && x < width - 1) {
+        const neighbour = featureLabels[index + 1];
+        if (neighbour === 0 || realFeatures[neighbour - 1].groupId !== groupId) isBoundary = true;
+      }
+      if (!isBoundary && y > 0) {
+        const neighbour = featureLabels[index - width];
+        if (neighbour === 0 || realFeatures[neighbour - 1].groupId !== groupId) isBoundary = true;
+      }
+      if (!isBoundary && y < height - 1) {
+        const neighbour = featureLabels[index + width];
+        if (neighbour === 0 || realFeatures[neighbour - 1].groupId !== groupId) isBoundary = true;
+      }
+      if (isBoundary) boundary[index] = 1;
+    }
+  }
+
+  const spansByFeature: RleSpan[][] = realFeatures.map(() => []);
+  const stats = realFeatures.map(() => ({
+    pixels: 0,
+    minX: width,
+    minY: height,
+    maxX: 0,
+    maxY: 0,
+    sumX: 0,
+    sumY: 0,
+  }));
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let x = 0;
+    while (x < width) {
+      const index = row + x;
+      const label = featureLabels[index];
+      if (label === 0 || boundary[index]) { x++; continue; }
+      const x0 = x;
+      while (x < width) {
+        const next = row + x;
+        if (featureLabels[next] !== label || boundary[next]) break;
+        x++;
+      }
+      const x1 = x - 1;
+      const ordinal = label - 1;
+      spansByFeature[ordinal].push({ y, x0, x1 });
+      const length = x1 - x0 + 1;
+      const stat = stats[ordinal];
+      stat.pixels += length;
+      if (x0 < stat.minX) stat.minX = x0;
+      if (y < stat.minY) stat.minY = y;
+      if (x1 > stat.maxX) stat.maxX = x1;
+      if (y > stat.maxY) stat.maxY = y;
+      stat.sumX += ((x0 + x1) / 2) * length;
+      stat.sumY += y * length;
+    }
+  }
+
+  const regions: PixelRegion[] = [];
+  for (let index = 0; index < realFeatures.length; index++) {
+    const feature = realFeatures[index];
+    const stat = stats[index];
+    // A one-pixel-wide part can erode to nothing; keep its full spans in that
+    // case rather than dropping it from the UI and output.
+    const spans = stat.pixels > 0 ? spansByFeature[index] : feature.spans;
+    const region: PixelRegion = {
+      id: `region-${feature.id}`,
+      label: index + 1,
+      colorGroupId: feature.groupId!,
+      memberHex: feature.meanHex,
+      bbox: stat.pixels > 0
+        ? { x0: stat.minX, y0: stat.minY, x1: stat.maxX, y1: stat.maxY }
+        : { ...feature.bbox },
+      pixelCount: stat.pixels > 0 ? stat.pixels : feature.pixelCount,
+      centroid: stat.pixels > 0
+        ? { x: Math.round(stat.sumX / stat.pixels), y: Math.round(stat.sumY / stat.pixels) }
+        : { ...feature.centroid },
+      spans,
+    };
+    regions.push(region);
+    for (const span of spans) {
+      const row = span.y * width;
+      for (let x = span.x0; x <= span.x1; x++) labelMap[row + x] = region.label;
+    }
+  }
+
+  return { regions, labelMap };
+}
+
+const isRemnantFeature = (feature: ImageFeature): boolean =>
+  feature.id.startsWith('feature-remnant-');
+
+const FEATURE_MERGE_BOUNDARY = 24;
+const FEATURE_MERGE_MEAN_DISTANCE = 30;
+const FEATURE_MERGE_MIN_SHARED = 8;
+
+/**
+ * Join adjacent fragments of the same colour group when the boundary between
+ * them is soft. Region growing leaves shading bands as separate parts; on the
+ * wavy Union Jack the red diagonals used to be dozens of pieces even though
+ * their boundaries differ by only a few RGB units. Strong edges (hair against
+ * a same-coloured background, for example) stay separate so one click still
+ * selects the object the user sees.
+ *
+ * Remnant features are kept out of the merge: they aggregate scattered
+ * leftovers, and folding them into a real part would make that part select
+ * pixels all over the image.
+ */
+export function mergeFeatureFragments(
+  imageData: ImageData,
+  features: ImageFeature[]
+): ImageFeature[] {
+  const { width, height, data } = imageData;
+  const pixelCount = width * height;
+  const realIndices = features
+    .map((feature, index) => (isRemnantFeature(feature) ? -1 : index))
+    .filter((index) => index >= 0);
+  if (realIndices.length < 2) return features;
+
+  const labelMap = new Int32Array(pixelCount).fill(-1);
+  for (const index of realIndices) {
+    for (const span of features[index].spans) {
+      const row = span.y * width;
+      for (let x = span.x0; x <= span.x1; x++) labelMap[row + x] = index;
+    }
+  }
+
+  interface PairStat { count: number; diff: number }
+  const pairs = new Map<number, PairStat>();
+  const pairKey = (a: number, b: number) => (a < b ? a * 1_000_000 + b : b * 1_000_000 + a);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const a = labelMap[row + x];
+      if (a < 0) continue;
+      const oa = (row + x) * 4;
+      const neighbours: number[] = [];
+      if (x + 1 < width) neighbours.push(row + x + 1);
+      if (y + 1 < height) neighbours.push(row + width + x);
+      for (const neighbour of neighbours) {
+        const b = labelMap[neighbour];
+        if (b < 0 || b === a) continue;
+        const ga = features[a].groupId;
+        if (!ga || ga !== features[b].groupId) continue;
+        const ob = neighbour * 4;
+        const diff =
+          Math.abs(data[oa] - data[ob]) +
+          Math.abs(data[oa + 1] - data[ob + 1]) +
+          Math.abs(data[oa + 2] - data[ob + 2]);
+        const key = pairKey(a, b);
+        const stat = pairs.get(key) ?? { count: 0, diff: 0 };
+        stat.count++;
+        stat.diff += diff;
+        pairs.set(key, stat);
+      }
+    }
+  }
+
+  const parent = features.map((_, index) => index);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[index] !== root) {
+      const next = parent[index];
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+
+  for (const [key, stat] of pairs) {
+    if (stat.count < FEATURE_MERGE_MIN_SHARED) continue;
+    if (stat.diff / stat.count > FEATURE_MERGE_BOUNDARY) continue;
+    const a = Math.floor(key / 1_000_000);
+    const b = key % 1_000_000;
+    const rootA = find(a);
+    const rootB = find(b);
+    if (rootA === rootB) continue;
+    const rgbA = hexToRgb(features[rootA].meanHex);
+    const rgbB = hexToRgb(features[rootB].meanHex);
+    if (!rgbA || !rgbB) continue;
+    if (perceptualDistSq(rgbA.r, rgbA.g, rgbA.b, rgbB.r, rgbB.g, rgbB.b) >
+      FEATURE_MERGE_MEAN_DISTANCE * FEATURE_MERGE_MEAN_DISTANCE) continue;
+    parent[rootB] = rootA;
+  }
+
+  const rootSeeds: number[] = [];
+  const rootToIndex = new Map<number, number>();
+  for (const index of realIndices) {
+    const root = find(index);
+    if (!rootToIndex.has(root)) {
+      rootToIndex.set(root, rootSeeds.length);
+      rootSeeds.push(root);
+    }
+  }
+
+  const mergedLabels = new Int32Array(pixelCount).fill(-1);
+  for (let i = 0; i < pixelCount; i++) {
+    const label = labelMap[i];
+    if (label < 0) continue;
+    const root = rootToIndex.get(find(label));
+    if (root !== undefined) mergedLabels[i] = root;
+  }
+
+  const merged: ImageFeature[] = rootSeeds.map((root, index) => ({
+    ...features[root],
+    id: `feature-${index + 1}`,
+    spans: [],
+    bbox: { x0: width, y0: height, x1: 0, y1: 0 },
+    centroid: { x: 0, y: 0 },
+    pixelCount: 0,
+    meanHex: '#000000',
+    touchesBorder: false,
+    area: 'centre',
+  }));
+  const sums = merged.map(() => ({ x: 0, y: 0, r: 0, g: 0, b: 0 }));
+
+  // Rebuild spans and exact means from the merged labels in one row scan.
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let x = 0;
+    while (x < width) {
+      const index = mergedLabels[row + x];
+      if (index < 0) { x++; continue; }
+      const x0 = x;
+      while (x < width && mergedLabels[row + x] === index) x++;
+      const x1 = x - 1;
+      const feature = merged[index];
+      feature.spans.push({ y, x0, x1 });
+      const bbox = feature.bbox;
+      if (x0 < bbox.x0) bbox.x0 = x0;
+      if (y < bbox.y0) bbox.y0 = y;
+      if (x1 > bbox.x1) bbox.x1 = x1;
+      if (y > bbox.y1) bbox.y1 = y;
+      const length = x1 - x0 + 1;
+      const sum = sums[index];
+      sum.x += ((x0 + x1) / 2) * length;
+      sum.y += y * length;
+      feature.pixelCount += length;
+      for (let px = x0; px <= x1; px++) {
+        const offset = (row + px) * 4;
+        sum.r += data[offset];
+        sum.g += data[offset + 1];
+        sum.b += data[offset + 2];
+      }
+    }
+  }
+
+  for (let index = 0; index < merged.length; index++) {
+    const feature = merged[index];
+    const sum = sums[index];
+    if (feature.pixelCount === 0) continue;
+    feature.centroid = {
+      x: Math.round(sum.x / feature.pixelCount),
+      y: Math.round(sum.y / feature.pixelCount),
+    };
+    feature.meanHex = rgbToHex(
+      sum.r / feature.pixelCount,
+      sum.g / feature.pixelCount,
+      sum.b / feature.pixelCount
+    );
+    feature.touchesBorder = feature.bbox.x0 === 0 || feature.bbox.y0 === 0
+      || feature.bbox.x1 === width - 1 || feature.bbox.y1 === height - 1;
+    const relativeY = feature.centroid.y / Math.max(1, height - 1);
+    feature.area = relativeY < 0.25 ? 'top' : relativeY < 0.45 ? 'upper'
+      : relativeY < 0.7 ? 'centre' : relativeY < 0.88 ? 'lower' : 'bottom';
+  }
+
+  return [...merged.filter((feature) => feature.pixelCount > 0), ...features.filter(isRemnantFeature)];
 }
 
 function buildSpans(pixels: Uint32Array, width: number): RleSpan[] {

@@ -169,6 +169,7 @@ test.describe('Irodori end-to-end', () => {
     await expect(page.getByTestId('selection-toolbar')).toBeVisible();
 
     const groupsBefore = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-advanced-toggle').click();
     await page.getByTestId('selection-tool-brush').click();
 
     const canvas = page.getByTestId('image-canvas');
@@ -215,7 +216,7 @@ test.describe('Irodori end-to-end', () => {
     await page.mouse.click(x, y);
 
     const countLabel = page.getByTestId('selection-count');
-    await expect(countLabel).toContainText('1 shape');
+    await expect(countLabel).toContainText('1 part');
     const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
     // A single quadrant of the fixture is 16x16 pixels of a 64x64 image.
     expect(selected).toBeGreaterThan(10_000);
@@ -251,13 +252,14 @@ test.describe('Irodori end-to-end', () => {
     await expect(page.getByTestId('hovered-region')).toBeVisible();
     await expect(page.getByTestId('hovered-region')).not.toContainText('region-manual');
     await page.mouse.click(x, y);
-    await expect(page.getByTestId('selection-count')).toContainText('1 shape');
+    await expect(page.getByTestId('selection-count')).toContainText('1 part');
   });
 
   test('deleting a shape-created group removes it', async ({ page }) => {
     test.setTimeout(90_000);
     await upload(page, 'flag.png');
     const before = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-advanced-toggle').click();
     await page.getByTestId('selection-tool-brush').click();
     const box = await page.getByTestId('image-canvas').boundingBox();
     expect(box).not.toBeNull();
@@ -301,7 +303,7 @@ test.describe('Irodori end-to-end', () => {
     expect(shapesAfter).toBe(shapesBefore);
     await expect(page.getByTestId('adjust-help-toggle')).toBeVisible();
     await page.getByTestId('adjust-help-toggle').click();
-    await expect(page.getByTestId('adjust-help')).toContainText('How Adjust works');
+    await expect(page.getByTestId('adjust-help')).toContainText('How parts work');
 
     // Pick a detected part from inside its group.
     await page.getByTestId('group-feature-chip').first().click();
@@ -323,13 +325,70 @@ test.describe('Irodori end-to-end', () => {
     await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
   });
 
+  test('one click on an auto-detected part recolours only that part', async ({ page }) => {
+    test.setTimeout(120_000);
+    await upload(page, 'anime-portrait.png');
+    // Exact palette targets make the assertion unambiguous.
+    await page.getByTestId('recolor-mode-palette').click();
+
+    const box = await page.getByTestId('image-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    // No selection tool needs to be chosen: picking a part is the default.
+    await page.mouse.click(box!.x + box!.width * 0.5, box!.y + box!.height * 0.16);
+
+    const countLabel = page.getByTestId('selection-count');
+    await expect(countLabel).toContainText('1 part');
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    expect(selected).toBeGreaterThan(8_000);
+
+    const groupsBefore = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-new-group').click();
+    await expect(page.getByTestId('color-group')).toHaveCount(groupsBefore + 1);
+
+    const newGroup = page.getByTestId('color-group').last();
+    await newGroup.getByTestId('target-color').click();
+    const input = page.getByLabel('Hex color');
+    await input.fill('#00ff00');
+    await input.press('Enter');
+    await page.getByRole('button', { name: /apply color/i }).click();
+
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+
+    const probes = await page.evaluate(() => {
+      const processed = document.querySelector('img[alt="Cleaned"]') as HTMLImageElement;
+      const canvas = document.createElement('canvas');
+      canvas.width = processed.naturalWidth;
+      canvas.height = processed.naturalHeight;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(processed, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let green = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] < 60 && data[i + 1] > 200 && data[i + 2] < 60) green++;
+      }
+      const at = (fx: number, fy: number) => {
+        const x = Math.floor(canvas.width * fx);
+        const y = Math.floor(canvas.height * fy);
+        const offset = (y * canvas.width + x) * 4;
+        return [data[offset], data[offset + 1], data[offset + 2]];
+      };
+      return { green, face: at(0.5, 0.62), background: at(0.05, 0.05) };
+    });
+
+    expect(probes.green).toBeGreaterThan(5_000);
+    const isGreen = ([r, g, b]: number[]) => g > 150 && g > r * 1.5 && g > b * 1.5;
+    expect(isGreen(probes.face)).toBe(false);
+    expect(isGreen(probes.background)).toBe(false);
+  });
+
   test('green parts show on hover and are recolourable', async ({ page }) => {
     test.setTimeout(90_000);
     await upload(page, 'green-ribbon.png');
     // Exact palette target keeps the recolouring assertion unambiguous.
     await page.getByTestId('recolor-mode-palette').click();
 
-    const greenPart = page.locator('[data-testid="group-feature-chip"][title^="feature-5 "]');
+    const greenPart = page.locator('[data-testid="group-feature-chip"][data-mean-hex="#66ad8b"]').first();
     await expect(greenPart).toBeVisible();
     await greenPart.hover();
     await expect(page.getByTestId('selection-overlay')).toBeVisible();
@@ -371,6 +430,7 @@ test.describe('Irodori end-to-end', () => {
     test.setTimeout(90_000);
     // The anime artwork has plenty of antialiased pixels no feature claims.
     await upload(page, 'anime-portrait.png');
+    await page.getByTestId('selection-advanced-toggle').click();
     await page.getByTestId('selection-tool-unassigned').click();
 
     const box = await page.getByTestId('image-canvas').boundingBox();
@@ -395,6 +455,8 @@ test.describe('Irodori end-to-end', () => {
   test('magnifier colour selection feeds the same region workflow', async ({ page }) => {
     test.setTimeout(90_000);
     await upload(page, 'flag.png');
+    // The magnifier belongs to the inspect tool; picking parts is the default.
+    await page.getByTestId('selection-tool-pan').click();
 
     const canvas = page.getByTestId('image-canvas');
     const box = await canvas.boundingBox();

@@ -206,6 +206,11 @@ const App: React.FC = () => {
       if (!feature.groupId) continue;
       (featureIdsByGroup[feature.groupId] ??= []).push(feature.id);
     }
+    const regionIdsByGroup: Record<string, string[]> = {};
+    for (const region of extractedRegions) {
+      if (!region.colorGroupId) continue;
+      (regionIdsByGroup[region.colorGroupId] ??= []).push(region.id);
+    }
 
     // Keep every extracted region: the label map indexes this exact array, so
     // filtering it would shift all region ordinals. Regions whose group is not
@@ -217,6 +222,7 @@ const App: React.FC = () => {
       colorGroups: significantGroups.map((group) => ({
         ...group,
         featureIds: featureIdsByGroup[group.id] ?? [],
+        regionIds: regionIdsByGroup[group.id] ?? [],
       })),
       regions: extractedRegions,
       manualLayerIds: [],
