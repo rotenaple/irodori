@@ -69,27 +69,42 @@ panels and background pieces.
 - A part chip can be dragged onto another group, or opened to choose **Move to group / New group /
   Select on image**. Moving a part creates a region for its pixels in the worker, so the move
   changes the output, not just the sidebar.
-- **Select similar parts** in the Adjust bar selects other non-background features with a close
+- **Select similar parts** in the Parts bar selects other non-background features with a close
   mean colour (how the several grey hair components can be recoloured together). Assign / New group
-  then apply, with overlapping exact-colour regions removed so the worker's first-wins rasterisation
-  does not keep their old colours.
+  then apply, with overlapping regions removed so the worker's first-wins rasterisation does not
+  keep their old colours.
 - Moving the **Color Grouping** slider used to rebuild colour groups from scratch and drop all
   spatial memberships. It now carries `featureIds` / `regionIds` over by group id and re-homes
   orphans to the nearest surviving group. An E2E assertion checks the part chips survive the slider.
-- The Adjust bar has a **?** help panel explaining each tool, the three-step workflow, and how the
-  numeric control interacts with the active tool.
+- The Parts bar has a **?** help panel explaining the click-a-part workflow, the target group, and
+  when to use the manual correction tools behind **Correct**.
 - Hovering a part chip highlights exactly that part on the image, like hovering a colour group.
-- A new Playwright test uploads the anime portrait, checks the slider regression, picks a part from
-  inside its group, uses Select similar, creates a group and applies successfully.
+- Playwright uploads the anime portrait, checks the slider regression, picks a part from inside its
+  group, uses Select similar, creates a group and applies successfully. A second test clicks the
+  hair directly, creates a group and proves the face and same-coloured background are untouched.
+
+## 3.1 Auto parts are now the worker regions
+
+The original feature model was sidebar-only: the worker still used exact palette-member components,
+so clicking a visible part selected one shade of it. It also compared a squared distance against an
+unsquared tolerance, making the effective budget ~4.5 and fragmenting shaded parts.
+
+Both are fixed. `extractFeatures` now takes a true perceptual distance; `suggestFeatureTolerance`
+picks 16 for flat art and 16–22 for detailed art from the sampled image style. Detected parts are
+converted to the worker's `PixelRegion`s by `buildFeatureRegions`, adjacent same-group fragments
+with soft boundaries are merged by `mergeFeatureFragments`, and cross-group antialiased boundary
+pixels stay out of the regions so palette mode keeps hard edges. Clicking a part is the default
+interaction; the manual brush tools live behind **Correct**. Measurements and the exact thresholds
+are in [quality-plan.md §14](quality-plan.md#14-auto-part-detection-no-manual-painting).
 
 ## 4. Limitations / next steps
 
 - Feature names are positional + colour (`upper · #b9b8b6`), not semantic. Real labels like "hair"
   need a segmentation model; the thumbnails are the current way to identify a part visually.
-- Hair is still split into several spatially disconnected components. "Select similar parts"
-  mitigates it, but a hierarchy that merges same-colour features by proximity (excluding
-  border-touching ones) would make hair a single one-click target. This needs care to avoid
-  merging hair with the shirt.
+- Hair is now one 17 315 px part on the anime fixture, and the wavy flag's red diagonals consolidate
+  into single parts after the tolerance fix and soft-fragment merge. Remaining fragmentation is
+  mostly small details; "Select similar parts" covers the rest. A proximity hierarchy could still
+  help illustrations where one object is split by strong internal outlines.
 - Hovering a part chip highlights that part over the source image, matching the existing colour
   group hover behaviour.
 - Pixels no feature claimed are attached to their **nearest colour group** by a remnant pass, so
@@ -99,6 +114,6 @@ panels and background pieces.
 - Palette mode is now a true flat recolour: `preserveShading` defaults off, so the target hex is
   exact, and Phase 3 hard-snaps palette-mode edge blends instead of leaving a residual mix. On the
   wavy flag, exact target pixels rose from 1 204 to 32 613 and blended edge pixels fell from 13 107
-  to 4 901. Tint mode keeps the soft blend to avoid jagged edges.
+  to 4 701 after cross-group boundary erosion. Tint mode keeps the soft blend to avoid jagged edges.
 - Thumbnails are generated from the source image in the browser; for very large images a cached
   downscaled preview would be cheaper. A search/filter over many part chips would also help.

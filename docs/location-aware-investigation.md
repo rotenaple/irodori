@@ -2,6 +2,9 @@
 
 Status: **investigation complete; acceleration, region model, and manual adjustment implemented.**
 SVG element-level regions and region-aware Phase 2/3 representatives remain as follow-ups.
+The raster label map now comes from the auto-detected parts themselves
+(`buildFeatureRegions`), not exact palette colours; see
+[docs/quality-plan.md §14](quality-plan.md#14-auto-part-detection-no-manual-painting).
 Implementation notes are in [docs/quality-plan.md §10](/root/irodori/docs/quality-plan.md).
 
 This document answers three questions:

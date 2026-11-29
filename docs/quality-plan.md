@@ -1,6 +1,6 @@
 # Irodori quality plan
 
-Status: **Phase 0 and Phase 1 complete; Phase 2 in progress.** See the progress log at the end.
+Status: **Phases 0–6 complete; Phase 7 and auto-part hardening in progress.** See the progress log at the end.
 
 ## Progress log
 
@@ -57,6 +57,7 @@ Implemented since the first review:
 - Added unit/performance tests for downscaling, LUT accuracy/build time, and compression reporting.
 - Added SVG `currentColor` inheritance and 4-digit-hex extraction/recolor coverage.
 - Phase 3 now uses generation-stamped touched-key arrays, removing two full `fill(0)` passes per output pixel.
+- Fixed auto part detection: the feature grower treated its tolerance as a squared distance, so the default of 20 was an effective distance of ~4.5 and split shaded parts into dozens of shards. Tolerance is now a true perceptual distance, chosen from image texture (16 flat → 22 shaded); detected parts are the same regions the worker recolours; soft same-group fragments merge while strong edges and remnants stay separate; cross-group boundary pixels stay out of worker regions so palette mode still snaps edges. Clicking a part is the default interaction, with brush/detail/unassigned/eraser moved behind **Correct**. See §14.
 
 ## 1. Baseline
 
@@ -782,3 +783,55 @@ Open: expose the auto-selection score in the UI so users can see why a threshold
 - [x] SVG upload resets the method to palette (tested after a tinted raster), analysis workers are
       recreated on upload, and selection tools/state reset per image.
 - [x] Mobile tab radios are focusable (`sr-only` + focus-visible outline) rather than `display:none`.
+
+---
+
+## 14. Auto part detection (no manual painting)
+
+The goal is that a user clicks a visible part and recolours it, without painting a mask. The
+original feature grower could not do that:
+
+- `extractFeatures` compared `perceptualDistSq(...)` (a **squared** distance) against `tolerance`
+  (20), so the real budget was a distance of ~4.5. On the 227×284 anime fixture that produced
+  **99 fragments**; hair highlights, folds and antialiasing each became separate parts.
+- Features were only a sidebar model. The worker's label map came from `extractRegions`, which
+  kept only exact palette-member colours, so "Pick shape" selected one shade of a part rather than
+  the part the user saw.
+
+Changes:
+
+- `tolerance` is documented and implemented as a true perceptual distance.
+  `suggestFeatureTolerance()` uses the existing sampled style: `uniqueRatio < 0.02` (flat art) gets
+  16; detailed art gets `16 + (meanGradient - 2) × 0.3`, capped at 22. The anime fixture chooses 20,
+  the wavy Union Jack 18, the ribbon 18, and the cross 16.
+- The analysis worker turns detected parts into the **same** `PixelRegion`s the processing worker
+  consumes (`buildFeatureRegions`). The UI and output now share one shape model, so a click maps to
+  exactly the pixels the worker will recolour.
+- `mergeFeatureFragments()` joins adjacent fragments of the same colour group when their shared
+  boundary averages at most 24/765 per-pixel channel difference. Hair against a same-coloured
+  background (average 74) and hair against skin stay separate; the wavy flag's red diagonal
+  fragments (average 6–8) become one part. Remnant features are never folded into a real part, so a
+  part never selects scattered leftovers.
+- Cross-group boundary pixels are excluded from worker regions. Leaving antialiased blends inside a
+  palette-mode region baked the blend into the target and raised the wavy-flag intermediate-pixel
+  metric from ~1k to ~16k; eroding those pixels from the region restores the edge pipeline and the
+  metric falls to ~4.7k.
+- The initial selection tool is **Pick shape** and clicking a part is the primary path. Brush,
+  detail, unassigned and the part picker moved behind **Correct**; hit radius is only shown with
+  the tools that use it. The target-group dropdown shows the group's source hex and part count
+  instead of an internal `group-…` id.
+
+Measured on the committed fixtures (`extractFeatures` + merge; regions exclude boundary pixels):
+
+| Fixture | Before (effective d≈4.5) | After |
+|---|---:|---:|
+| anime portrait | 99 features | 75 parts; hair 17 315 px, face 3 959 px, one click recolours only the hair |
+| wavy Union Jack | 113 features, red diagonals fragmented | 60 parts, each red diagonal one part |
+| green ribbon | 75 features | 49 parts |
+| red cross | 28 features | 16 parts |
+| flat flag | 4 features | 4 unchanged quadrants |
+
+Tests: 191 unit/property/integration tests and 31 Playwright tests pass. The new E2E test
+`one click on an auto-detected part recolours only that part` proves the hair can be split into a
+new group and turned green while the face and same-coloured background keep their pixels. The
+palette-edge guard still passes at 1X (exact target pixels >20k, intermediate <8k).

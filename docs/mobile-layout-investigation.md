@@ -19,8 +19,9 @@ the image workspace started *below* the group cards and Apply button.
   "See All (2490 more)" per card, which dominated the scroll.
 - [ControlPanel.tsx](/root/irodori/components/ControlPanel.tsx) — noise/edge/transparency/pixel-art
   sliders are behind a mobile-only **Fine tuning** disclosure (always visible on desktop).
-- [ImageWorkspace.tsx](/root/irodori/components/ImageWorkspace.tsx) — the Adjust toolbar uses tighter
-  spacing and hides the inline hint text on mobile, giving more height to the image.
+- [ImageWorkspace.tsx](/root/irodori/components/ImageWorkspace.tsx) — the Parts toolbar uses tighter
+  spacing and hides the inline hint text on mobile, giving more height to the image. Manual
+  correction tools stay collapsed behind **Correct**.
 
 Two follow-up regressions were found and fixed in the same area:
 
