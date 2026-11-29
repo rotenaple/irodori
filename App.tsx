@@ -1,31 +1,47 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react';
-import { ColorInstance, PixelArtConfig, ProcessingState, RecolorMode, TintSettings, Supergroup } from './types';
+import { ColorGroup, ColorInstance, ImageFeature, PixelArtConfig, PixelRegion, ProcessingState, RecolorMode, ShapeSelection, TintSettings, Supergroup } from './types';
 import {
   hexToHsl,
   calculateGroupBaseHue,
   applyTintToHex,
+  groupHasCoherentHue,
   type ExtractionResult,
 } from './utils/colorUtils';
 import {
   mergeGroups as mergeGroupsOp,
   moveColorToGroup as moveColorToGroupOp,
   recomputeGroups as recomputeGroupsOp,
-  removeManualLayer as removeManualLayerOp,
+  removeLayerOrGroup as removeLayerOrGroupOp,
   createEmptyGroupState,
+  mergeColorInstances,
+  moveFeatureToGroup,
 } from './utils/groupOperations';
 import { buildEffectiveTints, buildPalette } from './utils/paletteBuilder';
+import { rasterizeRegions, buildSpanIndex, spansOverlapIndex, subtractSpans, summarizeSpans } from './utils/processing/regions';
 import { buildRecolorPlan } from './utils/recolorPlan';
 import { recolorSvg } from './utils/svgRecolor';
 import { extractSvgColors } from './utils/svgColorExtraction';
 import { JobGuard } from './utils/jobGuard';
 import { formatSize } from './utils/formatUtils';
+import {
+  buildDebugConfig,
+  debugConfigFileName,
+  decodeLabelMap,
+  deserializeGroupState,
+  parseDebugConfig,
+} from './utils/debugConfig';
+import type { DebugConfig, WorkerParameters } from './types';
 import { useGroupHistory } from './hooks/useGroupHistory';
 import { useGroupingDistance } from './hooks/useGroupingDistance';
 import { Header } from './components/Header';
+import { DebugPanel } from './components/DebugPanel';
 import { ControlPanel } from './components/ControlPanel';
 import { ImageWorkspace } from './components/ImageWorkspace';
 import { ColorPickerModal } from './components/ColorPickerModal';
 import { TintModal } from './components/TintModal';
+
+const nextRegionLabel = (regions: PixelRegion[]): number =>
+  regions.reduce((max, region) => Math.max(max, region.label ?? 0), 0) + 1;
 
 const App: React.FC = () => {
   const {
@@ -39,6 +55,7 @@ const App: React.FC = () => {
   } = useGroupHistory(createEmptyGroupState());
   const {
     colorGroups,
+    regions,
     manualLayerIds,
     selectedInGroup,
     enabledGroups,
@@ -59,7 +76,7 @@ const App: React.FC = () => {
   const [vertexInertia, setVertexInertia] = useState<number>(100);
   const [disableRecoloring, setDisableRecoloring] = useState<boolean>(false);
   const [recolorMode, setRecolorMode] = useState<RecolorMode>('palette');
-  const [preserveShading, setPreserveShading] = useState<boolean>(true);
+
   const [disablePostProcessing, setDisablePostProcessing] = useState<boolean>(false);
   const [disableScaling, setDisableScaling] = useState<boolean>(false);
   const [alphaSmoothness, setAlphaSmoothness] = useState<number>(0);
@@ -97,28 +114,47 @@ const App: React.FC = () => {
   // NEW: State for Mobile View Selection
   const [mobileViewTarget, setMobileViewTarget] = useState<{ id: string, type: 'group' | 'color' } | null>(null);
 
+  const [regionLabelMap, setRegionLabelMap] = useState<Uint32Array | null>(null);
+  const [features, setFeatures] = useState<ImageFeature[]>([]);
+  const [featureSelection, setFeatureSelection] = useState<{ spans: import('./types').RleSpan[]; nonce: number } | null>(null);
+  const [hoveredFeatureId, setHoveredFeatureId] = useState<string | null>(null);
   const [fullColorList, setFullColorList] = useState<ColorInstance[]>([]);
   const [totalSamples, setTotalSamples] = useState<number>(0);
-  const [draggedItem, setDraggedItem] = useState<{ type: 'color' | 'group', colorHex?: string, groupId: string } | null>(null);
+  const [draggedItem, setDraggedItem] = useState<import('./types').DraggedItem | null>(null);
+
+  // Debug / reproduction snapshots. ?debug=1 opens the panel on load so a
+  // reporter can share an exact config without a long back-and-forth.
+  const [debugEnabled, setDebugEnabled] = useState(
+    () => new URLSearchParams(window.location.search).get('debug') === '1'
+  );
+  const [debugStatus, setDebugStatus] = useState<string | null>(null);
+  // A snapshot awaiting replay: the image-load effect skips auto-analysis so
+  // the restored groups are not immediately overwritten.
+  const restoreConfigRef = useRef<DebugConfig | null>(null);
+  const [imageLoadNonce, setImageLoadNonce] = useState(0);
 
   const {
     distance: colorGroupingDistance,
     distanceRef: groupingDistanceRef,
     change: handleGroupingDistanceChange,
     setImmediately: setGroupingDistanceImmediately,
-  } = useGroupingDistance({ fullColorList, totalSamples, commitGroupState });
+  } = useGroupingDistance({ fullColorList, totalSamples, features, regions, commitGroupState });
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sourceImageRef = useRef<HTMLImageElement>(null);
   const processedUrlRef = useRef<string | null>(null);
   const jobGuardRef = useRef<JobGuard>(new JobGuard());
+  const cancelProcessingRef = useRef<() => void>(() => {});
   const analysisWorkerRef = useRef<Worker | null>(null);
   const analysisJobRef = useRef<JobGuard>(new JobGuard());
 
   const applyColorExtraction = useCallback((
     extraction: Pick<ExtractionResult, 'groups' | 'allGroups' | 'totalSamples'>,
     width: number,
-    height: number
+    height: number,
+    extractedRegions: import('./types').PixelRegion[] = [],
+    extractedLabelMap?: Uint32Array,
+    extractedFeatures: ImageFeature[] = []
   ) => {
     const allFoundColors: ColorInstance[] = [];
     extraction.allGroups.forEach((group) => allFoundColors.push(...group.members));
@@ -129,7 +165,6 @@ const App: React.FC = () => {
     const pixelThreshold = extraction.totalSamples * THRESHOLD_PERCENT;
     const significantGroups = extraction.groups
       .filter((group) => group.totalCount >= pixelThreshold)
-      .slice(0, 10)
       .map((group) => ({
         ...group,
         representativeHex: group.members[0].hex,
@@ -143,8 +178,47 @@ const App: React.FC = () => {
       initialEnabled.add(group.id);
     });
 
+    // Features belong to colour groups by default. Re-home any feature whose
+    // nearest analysis group was filtered out of the visible top groups.
+    const groupedFeatures = extractedFeatures.map((feature) => {
+      if (significantGroups.some((group) => group.id === feature.groupId)) return feature;
+      const rgb = feature.meanHex;
+      let nearest = significantGroups[0]?.id;
+      let best = Infinity;
+      const parsed = /^#([0-9a-f]{6})$/i.exec(rgb);
+      if (parsed && significantGroups.length > 0) {
+        const n = parseInt(parsed[1], 16);
+        const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+        for (const group of significantGroups) {
+          const grp = /^#([0-9a-f]{6})$/i.exec(group.representativeHex ?? group.members[0]?.hex ?? '');
+          if (!grp) continue;
+          const m = parseInt(grp[1], 16);
+          const gr = (m >> 16) & 255, gg = (m >> 8) & 255, gb = m & 255;
+          const dr = r - gr, dg = g - gg, db = b - gb;
+          const distance = (dr * dr * 306 + dg * dg * 601 + db * db * 117) >> 10;
+          if (distance < best) { best = distance; nearest = group.id; }
+        }
+      }
+      return { ...feature, groupId: nearest };
+    });
+    const featureIdsByGroup: Record<string, string[]> = {};
+    for (const feature of groupedFeatures) {
+      if (!feature.groupId) continue;
+      (featureIdsByGroup[feature.groupId] ??= []).push(feature.id);
+    }
+
+    // Keep every extracted region: the label map indexes this exact array, so
+    // filtering it would shift all region ordinals. Regions whose group is not
+    // shown simply fall back to colour lookup in the worker.
+    setRegionLabelMap(extractedLabelMap ?? null);
+    setFeatures(groupedFeatures);
+    setFeatureSelection(null);
     resetGroupState({
-      colorGroups: significantGroups,
+      colorGroups: significantGroups.map((group) => ({
+        ...group,
+        featureIds: featureIdsByGroup[group.id] ?? [],
+      })),
+      regions: extractedRegions,
       manualLayerIds: [],
       selectedInGroup: initialSelections,
       enabledGroups: initialEnabled,
@@ -170,12 +244,21 @@ const App: React.FC = () => {
       if (!analysisJobRef.current.isCurrent(response.jobId)) return;
 
       if (response.type === 'complete' && response.result) {
+        if (response.result.suggestedThreshold !== undefined) {
+          setGroupingDistanceImmediately(response.result.suggestedThreshold);
+        }
+        if (response.result.suggestedMode) {
+          setRecolorMode(response.result.suggestedMode);
+        }
         setHasTransparency(response.result.hasTransparency);
         if (response.result.includedColors) {
           applyColorExtraction(
             response.result,
             response.result.width,
-            response.result.height
+            response.result.height,
+            response.result.regions,
+            response.result.labelMap,
+            response.result.features
           );
         }
       } else if (response.type === 'error') {
@@ -189,7 +272,7 @@ const App: React.FC = () => {
       setErrorMessage('The image analysis worker stopped unexpectedly.');
     };
     analysisWorkerRef.current = worker;
-  }, [applyColorExtraction]);
+  }, [applyColorExtraction, setGroupingDistanceImmediately, setRecolorMode]);
 
   useEffect(() => {
     const guard = analysisJobRef.current;
@@ -247,7 +330,7 @@ const App: React.FC = () => {
   }, [undoGroupEdit, redoGroupEdit, editTarget, tintModalGroupId]);
 
   // NEW: Logic for handling the View Button on mobile
-  const handleMobileView = (id: string, type: 'group' | 'color') => {
+  const handleMobileView = useCallback((id: string, type: 'group' | 'color') => {
     setMobileViewTarget(prev => {
       if (type === 'color') return { id, type };
       if (type === 'group') {
@@ -256,13 +339,13 @@ const App: React.FC = () => {
       }
       return { id, type };
     });
-  };
+  }, []);
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
       if (processingState === 'processing' || jobGuardRef.current.activeJobId !== null) {
-        cancelProcessing();
+        cancelProcessingRef.current();
       }
       if (processedUrlRef.current) {
         URL.revokeObjectURL(processedUrlRef.current);
@@ -271,8 +354,25 @@ const App: React.FC = () => {
       setErrorMessage(null);
       setCompressionWarning(null);
       setProcessingProgress(0);
+      setProcessedSize(0);
+      setImageDimensions(null);
+      restoreConfigRef.current = null;
+      setFullColorList([]);
+      setTotalSamples(0);
+      setRegionLabelMap(null);
+      setFeatures([]);
+      setFeatureSelection(null);
+      setHoveredFeatureId(null);
+      setHoveredColor(null);
+      setHoveredGroupId(null);
+      setEditTarget(null);
+      setTintModalGroupId(null);
+      setDraggedItem(null);
       setOriginalFileName(file.name);
       setOriginalSize(file.size);
+      // A long analysis must not keep the new image queued behind it.
+      analysisJobRef.current.cancel();
+      createAnalysisWorker();
       const isFileSvg = file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg');
       setIsSvg(isFileSvg);
 
@@ -283,16 +383,24 @@ const App: React.FC = () => {
         setDisableScaling(true);
         setDisablePostProcessing(true);
         setGroupingDistanceImmediately(15); // SVG uses tighter grouping
+        // SVG is vector paint: do not inherit tint mode from a previous raster.
+        setRecolorMode('palette');
       } else {
         setSvgContent(null);
+        setDisableScaling(false);
+        setDisablePostProcessing(false);
         setGroupingDistanceImmediately(45); // Raster images use looser grouping
       }
 
       const reader = new FileReader();
       reader.onload = (event) => {
         setImage(event.target?.result as string);
+        setImageLoadNonce((nonce) => nonce + 1);
         setProcessedImage(null);
         setProcessedBlob(null);
+        setRegionLabelMap(null);
+        setFeatures([]);
+        setFeatureSelection(null);
         setProcessingState('idle');
         resetGroupState(createEmptyGroupState());
         setActiveTab('original');
@@ -300,20 +408,22 @@ const App: React.FC = () => {
       };
       reader.readAsDataURL(file);
     }
-  };
+  }, [processingState, setGroupingDistanceImmediately, resetGroupState, createAnalysisWorker]);
 
   useEffect(() => {
     if (!image || !sourceImageRef.current) return;
 
     let cancelled = false;
+    const restoring = restoreConfigRef.current;
     analysisJobRef.current.cancel();
-    setHasTransparency(false);
+    setHasTransparency(restoring ? (restoring.parameters.hasTransparency ?? false) : false);
 
     const img = new Image();
-    img.src = image;
     img.onload = () => {
       if (cancelled) return;
-      setImageDimensions({ width: img.width, height: img.height });
+      // When replaying a snapshot the restored dimensions/group state are
+      // authoritative; re-analysis must not clobber them.
+      if (!restoring) setImageDimensions({ width: img.width, height: img.height });
       let drawWidth = img.width;
       let drawHeight = img.height;
 
@@ -328,6 +438,11 @@ const App: React.FC = () => {
         canvasRef.current.height = drawHeight;
         const mainCtx = canvasRef.current.getContext('2d');
         if (mainCtx) mainCtx.drawImage(img, 0, 0, drawWidth, drawHeight);
+      }
+
+      if (restoring) {
+        restoreConfigRef.current = null;
+        return;
       }
 
       if (isSvg && !svgContent) return;
@@ -356,6 +471,7 @@ const App: React.FC = () => {
             imageBitmap: bitmap,
             distanceThreshold: groupingDistanceRef.current,
             extractColors: !isSvg,
+            autoThreshold: !isSvg,
           }, [bitmap]);
         })
         .catch((err) => {
@@ -365,11 +481,18 @@ const App: React.FC = () => {
           );
         });
     };
+    img.onerror = () => {
+      if (cancelled) return;
+      // A bad data URL must not leave replay suppression armed forever.
+      restoreConfigRef.current = null;
+      setErrorMessage('Could not decode the source image. The file may be corrupt.');
+    };
+    img.src = image;
 
     return () => {
       cancelled = true;
     };
-  }, [image, isSvg, svgContent, applyColorExtraction, groupingDistanceRef]);
+  }, [image, imageLoadNonce, isSvg, svgContent, applyColorExtraction, groupingDistanceRef]);
 
   const setEnabledGroups = useCallback((value: React.SetStateAction<Set<string>>) => {
     commitGroupState((prev) => ({
@@ -385,21 +508,31 @@ const App: React.FC = () => {
     }));
   }, [commitGroupState]);
 
-  const moveColorToGroup = (
+  const moveColorToGroup = useCallback((
     colorHex: string,
     sourceGroupId: string,
     targetGroupId: string | 'new'
   ) => {
     commitGroupState((prev) => moveColorToGroupOp(prev, colorHex, sourceGroupId, targetGroupId));
-  };
+  }, [commitGroupState]);
 
-  const mergeGroups = (sourceGroupId: string, targetGroupId: string) => {
+  const mergeGroups = useCallback((sourceGroupId: string, targetGroupId: string) => {
     commitGroupState((prev) => mergeGroupsOp(prev, sourceGroupId, targetGroupId));
-  };
+  }, [commitGroupState]);
 
-  const recomputeGroups = () => {
+  const recomputeGroups = useCallback(() => {
     commitGroupState((prev) => recomputeGroupsOp(prev, fullColorList));
-  };
+  }, [commitGroupState, fullColorList]);
+
+  // The exact, derived configuration for this image. Both "Apply" and the
+  // debug export read this single object, so an exported snapshot always
+  // matches what actually produced the output.
+  const activeTints = useMemo(
+    () => recolorMode === 'tint'
+      ? buildEffectiveTints({ enabledGroups, selectedInGroup, tintOverrides, colorGroups, supergroups })
+      : {},
+    [recolorMode, enabledGroups, selectedInGroup, tintOverrides, colorGroups, supergroups]
+  );
 
   const palette = useMemo(
     () => buildPalette({
@@ -409,11 +542,42 @@ const App: React.FC = () => {
       tintOverrides,
       colorGroups,
       supergroups,
-      preserveShading,
+      preserveShading: false,
       mode: recolorMode,
+      tints: activeTints,
     }),
-    [enabledGroups, selectedInGroup, colorOverrides, tintOverrides, colorGroups, supergroups, preserveShading, recolorMode]
+    [enabledGroups, selectedInGroup, colorOverrides, tintOverrides, colorGroups, supergroups, recolorMode, activeTints]
   );
+
+  const workerParameters: WorkerParameters = useMemo(() => ({
+    upscaleFactor,
+    denoiseRadius,
+    edgeProtection,
+    disablePostProcessing,
+    disableRecoloring,
+    disableScaling,
+    palette,
+    colorGroups,
+    disabledGroups: colorGroups
+      .filter((group) => !enabledGroups.has(group.id))
+      .map((group) => group.id),
+    smoothingLevels,
+    vertexInertia,
+    alphaSmoothness,
+    preserveTransparency,
+    hasTransparency,
+    pixelArtConfig,
+    recolorMode,
+    tintOverrides: activeTints,
+    regions,
+    sourceWidth: imageDimensions?.width,
+    sourceHeight: imageDimensions?.height,
+  }), [
+    upscaleFactor, denoiseRadius, edgeProtection, disablePostProcessing, disableRecoloring,
+    disableScaling, palette, colorGroups, enabledGroups, smoothingLevels, vertexInertia,
+    alphaSmoothness, preserveTransparency, hasTransparency, pixelArtConfig, recolorMode,
+    activeTints, regions, imageDimensions,
+  ]);
 
   const workerRef = useRef<Worker | null>(null);
 
@@ -478,6 +642,150 @@ const App: React.FC = () => {
     setCompressionWarning(null);
     createWorker();
   }, [createWorker]);
+  cancelProcessingRef.current = cancelProcessing;
+
+  /** Serialise everything that produced the current (or next) output. */
+  const exportDebugConfig = useCallback(async () => {
+    if (!image) {
+      setDebugStatus('Load an image before exporting a config.');
+      return;
+    }
+    try {
+      let sha256: string | undefined;
+      try {
+        const bytes = await (await fetch(image)).arrayBuffer();
+        const digest = await crypto.subtle.digest('SHA-256', bytes);
+        sha256 = Array.from(new Uint8Array(digest))
+          .map((byte) => byte.toString(16).padStart(2, '0'))
+          .join('');
+      } catch {
+        // Hashing is a convenience; the embedded data URL is authoritative.
+      }
+
+      const config = buildDebugConfig({
+        source: {
+          fileName: originalFileName,
+          isSvg,
+          width: imageDimensions?.width ?? null,
+          height: imageDimensions?.height ?? null,
+          sizeBytes: originalSize,
+          sha256,
+          dataUrl: image,
+          svgContent,
+        },
+        parameters: workerParameters,
+        recolorMode,
+        groupingDistance: colorGroupingDistance,
+        fullColorList,
+        totalSamples,
+        features,
+        imageDimensions,
+        regionLabelMap,
+        groupState,
+      });
+      const blob = new Blob([JSON.stringify(config)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = debugConfigFileName(originalFileName);
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+      setDebugStatus(
+        `Exported ${debugConfigFileName(originalFileName)} (${(blob.size / 1024).toFixed(0)} KB). ` +
+        'Attach it to your issue report — it contains the source image and every setting.'
+      );
+    } catch (err) {
+      setDebugStatus(`Export failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [
+    image, originalFileName, isSvg, imageDimensions, originalSize, svgContent,
+    workerParameters, recolorMode, colorGroupingDistance, fullColorList, totalSamples,
+    features, regionLabelMap, groupState,
+  ]);
+
+  /** Replay a snapshot exactly: restore state, then suppress auto-analysis. */
+  const importDebugConfig = useCallback((text: string, fileName: string) => {
+    try {
+      const config = parseDebugConfig(text);
+      cancelProcessingRef.current();
+      if (processedUrlRef.current) {
+        URL.revokeObjectURL(processedUrlRef.current);
+        processedUrlRef.current = null;
+      }
+
+      restoreConfigRef.current = config;
+      const params = config.parameters;
+      const dataUrl = config.source.dataUrl;
+      if (!dataUrl) {
+        throw new Error('The debug config does not contain a source image.');
+      }
+      analysisJobRef.current.cancel();
+      createAnalysisWorker();
+      setUpscaleFactor(params.upscaleFactor);
+      setDenoiseRadius(params.denoiseRadius);
+      setEdgeProtection(params.edgeProtection);
+      setSmoothingLevels(params.smoothingLevels);
+      setVertexInertia(params.vertexInertia);
+      setAlphaSmoothness(params.alphaSmoothness);
+      setDisablePostProcessing(params.disablePostProcessing);
+      setDisableRecoloring(params.disableRecoloring);
+      setDisableScaling(params.disableScaling);
+      setPreserveTransparency(params.preserveTransparency);
+      setHasTransparency(params.hasTransparency ?? false);
+      setPixelArtConfig(params.pixelArtConfig ?? {
+        enabled: false, pixelWidth: 8, pixelHeight: 8, lockAspect: true,
+        showGrid: true, offsetX: 0, offsetY: 0, lockOffset: true,
+      });
+      setRecolorMode(params.recolorMode ?? 'palette');
+      setGroupingDistanceImmediately(config.session.groupingDistance);
+
+      const restoredState = deserializeGroupState(config.session.groupState);
+      const dimensions = config.session.imageDimensions;
+      const legacyLabelMap = decodeLabelMap(config.session.regionLabelMapBase64);
+      const rebuiltLabelMap = dimensions
+        ? rasterizeRegions(restoredState.regions, dimensions.width, dimensions.height, dimensions.width, dimensions.height)
+        : null;
+
+      setFullColorList(config.session.fullColorList ?? []);
+      setTotalSamples(config.session.totalSamples ?? 0);
+      setFeatures(config.session.features ?? []);
+      setImageDimensions(dimensions ?? null);
+      // New exports omit the label map (it is derivable); older ones carry it.
+      setRegionLabelMap(legacyLabelMap ? new Uint32Array(legacyLabelMap) : rebuiltLabelMap);
+      resetGroupState(restoredState);
+
+      setFeatureSelection(null);
+      setHoveredFeatureId(null);
+      setHoveredColor(null);
+      setHoveredGroupId(null);
+      setEditTarget(null);
+      setTintModalGroupId(null);
+      setDraggedItem(null);
+      setOriginalFileName(config.source.fileName || fileName);
+      setOriginalSize(config.source.sizeBytes ?? 0);
+      setIsSvg(config.source.isSvg);
+      setSvgContent(config.source.svgContent ?? null);
+      setProcessedImage(null);
+      setProcessedBlob(null);
+      setProcessedSize(0);
+      setProcessingState('idle');
+      setProcessingProgress(0);
+      setActiveTab('original');
+      setMobileViewTarget(null);
+      setErrorMessage(null);
+      setCompressionWarning(null);
+      // Re-run the load effect even when the data URL is unchanged.
+      setImageLoadNonce((nonce) => nonce + 1);
+      setImage(dataUrl);
+
+      setDebugStatus(
+        `Loaded ${fileName} (exported ${config.createdAt}). Click Apply to reproduce the exact output.`
+      );
+    } catch (err) {
+      restoreConfigRef.current = null;
+      setDebugStatus(`Load failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, [setGroupingDistanceImmediately, resetGroupState, createAnalysisWorker]);
 
   const processImage = async () => {
     if (!image || (!disableRecoloring && palette.length === 0) || !sourceImageRef.current || !workerRef.current) return;
@@ -491,12 +799,8 @@ const App: React.FC = () => {
     // The user may have cancelled or started another job while we yielded.
     if (!jobGuardRef.current.isCurrent(jobId)) return;
 
-    // Exactly one recolour method applies to the whole image. In tint mode
-    // groups without an explicit tint get an identity tint so they are not
-    // silently consolidated to their representative colour.
-    const activeTints = recolorMode === 'tint'
-      ? buildEffectiveTints({ enabledGroups, selectedInGroup, tintOverrides, colorGroups, supergroups })
-      : {};
+    // `activeTints` and `workerParameters` are derived once above and shared
+    // with the debug export so a snapshot always mirrors this exact call.
 
     if (isSvg && svgContent) {
       try {
@@ -525,27 +829,7 @@ const App: React.FC = () => {
         type: 'process',
         jobId,
         imageBitmap,
-        parameters: {
-          upscaleFactor,
-          denoiseRadius,
-          edgeProtection,
-          disablePostProcessing,
-          disableRecoloring,
-          disableScaling,
-          palette,
-          colorGroups,
-          disabledGroups: colorGroups
-            .filter((group) => !enabledGroups.has(group.id))
-            .map((group) => group.id),
-          smoothingLevels,
-          vertexInertia,
-          alphaSmoothness,
-          preserveTransparency,
-          hasTransparency,
-          pixelArtConfig,
-          recolorMode,
-          tintOverrides: activeTints
-        }
+        parameters: workerParameters,
       }, [imageBitmap]);
     } catch (err) {
       jobGuardRef.current.cancel();
@@ -555,7 +839,7 @@ const App: React.FC = () => {
     }
   };
 
-  const addManualLayer = (hex: string = '#ffffff') => {
+  const addManualLayer = useCallback((hex: string = '#ffffff') => {
     const id = `manual-${typeof crypto !== 'undefined' && crypto.randomUUID
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2, 11)}`;
@@ -565,11 +849,11 @@ const App: React.FC = () => {
       selectedInGroup: { ...prev.selectedInGroup, [id]: hex },
       enabledGroups: new Set(prev.enabledGroups).add(id),
     }));
-  };
+  }, [commitGroupState]);
 
-  const removeManualLayer = (id: string) => {
-    commitGroupState((prev) => removeManualLayerOp(prev, id));
-  };
+  const removeManualLayer = useCallback((id: string) => {
+    commitGroupState((prev) => removeLayerOrGroupOp(prev, id));
+  }, [commitGroupState]);
 
   const downloadImage = () => {
     if (processedBlob) {
@@ -593,6 +877,184 @@ const App: React.FC = () => {
     }
   };
 
+  const moveFeature = useCallback((
+    feature: ImageFeature,
+    sourceGroupId: string,
+    targetGroupId: string | 'new'
+  ) => {
+    commitGroupState((prev) => {
+      const next = moveFeatureToGroup(prev, feature, sourceGroupId, targetGroupId);
+      const target = targetGroupId === 'new'
+        ? next.colorGroups[next.colorGroups.length - 1]?.id
+        : targetGroupId;
+      if (!target) return next;
+
+      // The feature's pixels must actually change group in the worker too.
+      const featureIndex = buildSpanIndex(feature.spans);
+      const removedIds = new Set<string>();
+      const remainingRegions: PixelRegion[] = [];
+      for (const region of prev.regions) {
+        if (!spansOverlapIndex(region.spans, featureIndex)) {
+          remainingRegions.push(region);
+          continue;
+        }
+        // Keep the part of the region the feature does not cover. Deleting
+        // whole regions used to silently remove a large background shape.
+        const remainder = subtractSpans(region.spans, feature.spans);
+        if (remainder.length === 0) {
+          removedIds.add(region.id);
+        } else {
+          const summary = summarizeSpans(remainder);
+          remainingRegions.push({
+            ...region,
+            spans: remainder,
+            bbox: summary.bbox,
+            centroid: summary.centroid,
+            pixelCount: summary.pixelCount,
+          });
+        }
+      }
+
+      const region: PixelRegion = {
+        id: `region-feature-${feature.id}`,
+        label: nextRegionLabel(prev.regions),
+        colorGroupId: target,
+        memberHex: feature.meanHex,
+        bbox: { ...feature.bbox },
+        centroid: { ...feature.centroid },
+        pixelCount: feature.pixelCount,
+        spans: feature.spans,
+        manual: true,
+      };
+      return {
+        ...next,
+        regions: [...remainingRegions, region],
+        colorGroups: next.colorGroups.map((group) => {
+          const regionIds = (group.regionIds ?? []).filter((id) => !removedIds.has(id));
+          return group.id === target
+            ? { ...group, regionIds: [...regionIds, region.id] }
+            : { ...group, regionIds };
+        }),
+      };
+    });
+  }, [commitGroupState]);
+
+  const selectFeature = useCallback((picked: ImageFeature[]) => {
+    setFeatureSelection({ spans: picked.flatMap((feature) => feature.spans), nonce: Date.now() });
+  }, []);
+
+  const commitShapeSelection = useCallback((
+    selection: ShapeSelection,
+    action: 'assign' | 'new',
+    groupId: string
+  ) => {
+    // Features fully covered by this selection become manual regions; drop
+    // them from the feature list so a later regroup cannot re-home them.
+    const fullyCoveredFeatures = new Set<string>();
+    for (const feature of features) {
+      if (subtractSpans(feature.spans, selection.spans).length === 0) {
+        fullyCoveredFeatures.add(feature.id);
+      }
+    }
+    commitGroupState((prev) => {
+      const makeId = (prefix: string) =>
+        `${prefix}-${typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2, 11)}`;
+      const samples = selection.samples ?? [];
+      const selectionIndex = buildSpanIndex(selection.spans);
+      const removedIds = new Set(selection.sourceRegionIds ?? []);
+      const remainingRegions: PixelRegion[] = [];
+
+      for (const region of prev.regions) {
+        if (!spansOverlapIndex(region.spans, selectionIndex)) {
+          remainingRegions.push(region);
+          continue;
+        }
+        // Remove only the selected pixels. A detail brush over part of a
+        // background used to delete the whole region and lose its ownership.
+        const remainder = subtractSpans(region.spans, selection.spans);
+        if (remainder.length === 0) {
+          removedIds.add(region.id);
+        } else {
+          const summary = summarizeSpans(remainder);
+          remainingRegions.push({
+            ...region,
+            spans: remainder,
+            bbox: summary.bbox,
+            centroid: summary.centroid,
+            pixelCount: summary.pixelCount,
+          });
+        }
+      }
+
+      let colorGroups: ColorGroup[] = prev.colorGroups.map((group) => ({
+        ...group,
+        regionIds: (group.regionIds ?? []).filter((id) => !removedIds.has(id)),
+        featureIds: (group.featureIds ?? []).filter((id) => !fullyCoveredFeatures.has(id)),
+      }));
+      let selectedInGroup = prev.selectedInGroup;
+      let enabledGroups = prev.enabledGroups;
+      let targetGroupId = groupId;
+
+      if (action === 'new') {
+        targetGroupId = makeId('manual');
+        const members = samples.length > 0
+          ? samples
+          : [{ hex: '#ffffff', rgb: { r: 255, g: 255, b: 255 }, count: selection.pixelCount }];
+        const newGroup: ColorGroup = {
+          id: targetGroupId,
+          members,
+          totalCount: members.reduce((sum, member) => sum + member.count, 0),
+          representativeHex: members[0].hex,
+          baseHue: calculateGroupBaseHue(members),
+          regionIds: [],
+          deletable: true,
+        };
+        colorGroups = [...colorGroups, newGroup];
+        selectedInGroup = { ...prev.selectedInGroup, [targetGroupId]: members[0].hex };
+        enabledGroups = new Set(prev.enabledGroups).add(targetGroupId);
+      }
+
+      const summary = summarizeSpans(selection.spans);
+      const region: PixelRegion = {
+        id: makeId('region-manual'),
+        label: nextRegionLabel(prev.regions),
+        colorGroupId: targetGroupId,
+        memberHex: selectedInGroup[targetGroupId] ?? '#ffffff',
+        bbox: summary.bbox,
+        pixelCount: selection.pixelCount,
+        centroid: summary.centroid,
+        spans: selection.spans,
+        manual: true,
+      };
+
+      colorGroups = colorGroups.map((group) => {
+        if (group.id !== targetGroupId) return group;
+        // A brand-new group already owns its sampled colours; assigning to an
+        // existing group merges the selection's colours into it.
+        const members = action === 'new'
+          ? group.members
+          : mergeColorInstances(group.members, samples);
+        return {
+          ...group,
+          members,
+          totalCount: members.reduce((sum, member) => sum + member.count, 0),
+          regionIds: [...(group.regionIds ?? []), region.id],
+        };
+      });
+
+      return {
+        ...prev,
+        colorGroups,
+        regions: [...remainingRegions, region],
+        selectedInGroup,
+        enabledGroups,
+      };
+    });
+    if (fullyCoveredFeatures.size > 0) {
+      setFeatures((prev) => prev.filter((feature) => !fullyCoveredFeatures.has(feature.id)));
+    }
+  }, [commitGroupState, features]);
+
   const getTintForGroup = (id: string): TintSettings | undefined =>
     tintOverrides[id] ?? supergroups.find((sg) => sg.tint && sg.memberGroupIds.includes(id))?.tint;
 
@@ -606,7 +1068,11 @@ const App: React.FC = () => {
     const group = colorGroups.find((g) => g.id === id);
     const baseHex = selectedInGroup[id] || group?.representativeHex || '#ffffff';
     const baseHue = group?.baseHue ?? hexToHsl(baseHex)?.h ?? 0;
-    return applyTintToHex(baseHex, baseHue, tint);
+    return applyTintToHex(baseHex, baseHue, {
+      ...tint,
+      representativeHex: group?.representativeHex ?? baseHex,
+      groupHasHue: group ? groupHasCoherentHue(group.members) : false,
+    });
   };
 
   const effectiveHoveredGroupId = mobileViewTarget?.type === 'group' ? mobileViewTarget.id : hoveredGroupId;
@@ -614,10 +1080,45 @@ const App: React.FC = () => {
 
   return (
     <div className="h-full flex flex-col bg-white overflow-hidden">
-      <Header />
-      <main className="flex-1 w-full max-w-[1600px] mx-auto flex flex-col md:flex-row min-h-0 overflow-y-auto md:overflow-hidden">
-        <aside className="w-full md:w-96 lg:w-[420px] px-0 md:pl-10 flex-none md:h-full border-r border-ink/5 bg-white flex flex-col relative z-10">
-          <div className="px-4 md:px-6 py-4 overflow-y-auto md:overflow-y-auto custom-scrollbar flex-1 min-h-[400px] md:min-h-0">
+      <Header
+        debugEnabled={debugEnabled}
+        onToggleDebug={() => setDebugEnabled((enabled) => !enabled)}
+      />
+      {debugEnabled && (
+        <DebugPanel
+          fileName={originalFileName}
+          dimensions={imageDimensions}
+          groupCount={colorGroups.length}
+          regionCount={regions.length}
+          featureCount={features.length}
+          recolorMode={recolorMode}
+          groupingDistance={colorGroupingDistance}
+          status={debugStatus}
+          onExport={exportDebugConfig}
+          onImport={importDebugConfig}
+          onClose={() => setDebugEnabled(false)}
+        />
+      )}
+      <main className="flex-1 w-full max-w-[1600px] mx-auto flex flex-col md:flex-row min-h-0 overflow-hidden">
+        {/*
+          Mobile tabs are pure CSS (hidden radios + sibling selectors), so
+          switching views never re-renders the React tree. Both panes stay
+          mounted and their visibility is toggled by the browser only.
+        */}
+        <input type="radio" name="mobile-view" id="mobile-view-edit" className="mobile-view-radio sr-only" defaultChecked aria-label="Edit view" data-testid="mobile-tab-edit" />
+        <input type="radio" name="mobile-view" id="mobile-view-preview" className="mobile-view-radio sr-only" aria-label="Preview view" data-testid="mobile-tab-preview" />
+        <div className="mobile-tabs md:hidden flex-none flex gap-1 p-1.5 border-b border-ink/10 bg-white">
+          <label htmlFor="mobile-view-edit" className="mobile-tab-label flex-1 text-center py-2 rounded-lg text-ui-xs font-bold uppercase tracking-widest text-ink/50 cursor-pointer">
+            <i className="fa-solid fa-sliders mr-2"></i>Edit
+          </label>
+          <label htmlFor="mobile-view-preview" className="mobile-tab-label flex-1 text-center py-2 rounded-lg text-ui-xs font-bold uppercase tracking-widest text-ink/50 cursor-pointer">
+            <i className="fa-solid fa-image mr-2"></i>Preview
+          </label>
+        </div>
+
+        <div className="mobile-panes relative flex-1 min-h-0 overflow-hidden flex md:flex-row">
+        <aside className="mobile-pane-edit absolute inset-0 md:static md:inset-auto order-2 md:order-1 w-full md:w-96 lg:w-[420px] px-0 md:pl-10 flex-1 md:flex-none md:h-full border-r border-ink/5 bg-white z-10 min-h-0 flex flex-col">
+          <div className="px-4 md:px-6 py-3 md:py-4 overflow-y-auto custom-scrollbar flex-1 min-h-0">
             {/* Configurations Heading Removed */}
             <ControlPanel
               upscaleFactor={upscaleFactor} setUpscaleFactor={setUpscaleFactor}
@@ -632,7 +1133,9 @@ const App: React.FC = () => {
               setPreserveTransparency={setPreserveTransparency}
               image={image} onImageUpload={handleImageUpload}
               imageDimensions={imageDimensions}
-              colorGroups={colorGroups} manualLayerIds={manualLayerIds}
+              colorGroups={colorGroups} regions={regions} features={features}
+              onSelectFeature={selectFeature} onMoveFeature={moveFeature}
+              onHoverFeature={setHoveredFeatureId} hoveredFeatureId={hoveredFeatureId} manualLayerIds={manualLayerIds}
               selectedInGroup={selectedInGroup} enabledGroups={enabledGroups} setEnabledGroups={setEnabledGroups}
               colorOverrides={colorOverrides}
               onAddManualLayer={() => addManualLayer()}
@@ -653,8 +1156,6 @@ const App: React.FC = () => {
               setDisablePostProcessing={setDisablePostProcessing}
               disableRecoloring={disableRecoloring}
               setDisableRecoloring={setDisableRecoloring}
-              preserveShading={preserveShading}
-              setPreserveShading={setPreserveShading}
               recolorMode={recolorMode}
               setRecolorMode={setRecolorMode}
               isSvg={isSvg}
@@ -669,7 +1170,7 @@ const App: React.FC = () => {
               activeTab={activeTab}
             />
           </div>
-          <div className="px-4 md:px-6 py-4 z-20">
+          <div className="px-4 md:px-6 py-2 md:py-4 z-20 bg-white border-t border-ink/5 flex-none">
             <div className="flex flex-row gap-control mb-2">
               <button
                 onClick={undoGroupEdit}
@@ -739,7 +1240,7 @@ const App: React.FC = () => {
             </div>
           </div>
         </aside>
-        <section className="flex-1 md:h-full pt-1 pb-10 px-4 md:pt-2 md:pb-2 md:pr-16 md:pl-6 flex flex-col bg-canvas min-w-0 border-l border-ink/5 min-h-[200px] md:min-h-0">
+        <section className="mobile-pane-preview absolute inset-0 md:static md:inset-auto order-1 md:order-2 flex-1 min-h-0 pt-1 pb-1 md:pt-2 md:pb-2 px-2 md:px-4 md:pr-16 md:pl-6 flex flex-col bg-canvas min-w-0 border-b md:border-b-0 md:border-l border-ink/5 overflow-y-auto">
           <div className="flex-1 min-h-0">
             <ImageWorkspace
               image={image} processedImage={processedImage}
@@ -754,9 +1255,38 @@ const App: React.FC = () => {
               mobileViewTarget={mobileViewTarget}
               onClearMobileView={() => setMobileViewTarget(null)}
               pixelArtConfig={pixelArtConfig}
+              regions={regions}
+              regionLabelMap={regionLabelMap}
+              featureSelection={featureSelection}
+              features={features}
+              hoveredFeatureId={hoveredFeatureId}
+              onCommitSelection={commitShapeSelection}
+              resetToken={imageLoadNonce}
             />
           </div>
+
+          {/* Apply/Download stay reachable while inspecting the preview. */}
+          <div className="md:hidden flex-none flex gap-2 pt-2">
+            <button
+              onClick={processImage}
+              disabled={!image || (!disableRecoloring && palette.length === 0) || processingState === 'processing'}
+              data-testid="preview-apply"
+              className="flex-1 bg-ink text-white rounded-xl py-2.5 font-bold uppercase tracking-widest text-ui-xs disabled:opacity-40"
+            >
+              <i className="fa-solid fa-wand-magic-sparkles mr-2"></i>Apply
+            </button>
+            {processedImage && processingState !== 'processing' && (
+              <button
+                onClick={downloadImage}
+                data-testid="preview-download"
+                className="flex-1 bg-accent text-white rounded-xl py-2.5 font-bold uppercase tracking-widest text-ui-xs"
+              >
+                <i className="fa-solid fa-download mr-2"></i>Download
+              </button>
+            )}
+          </div>
         </section>
+        </div>
       </main>
       {editTarget && (
         <div
@@ -809,11 +1339,15 @@ const App: React.FC = () => {
                  return { hex, count: group.totalCount } as ColorInstance;
               }).filter((m): m is ColorInstance => m !== null);
               const memberBaseHues: Record<string, number> = {};
+              const memberRepresentatives: Record<string, string> = {};
+              const memberGroupHasHue: Record<string, boolean> = {};
               supergroup.memberGroupIds.forEach(gid => {
                 const group = colorGroups.find(g => g.id === gid);
                 if (!group) return;
                 const hex = selectedInGroup[gid] || group.representativeHex || group.members[0]?.hex || '#000000';
                 memberBaseHues[hex.toLowerCase()] = group.baseHue ?? hexToHsl(hex)?.h ?? 0;
+                memberRepresentatives[hex.toLowerCase()] = group.representativeHex ?? hex;
+                memberGroupHasHue[hex.toLowerCase()] = groupHasCoherentHue(group.members);
               });
 
               return (
@@ -822,7 +1356,11 @@ const App: React.FC = () => {
                   baseHue={calculateGroupBaseHue(members)}
                   currentSettings={supergroup.tint}
                   colorMembers={members}
+                  representativeHex={members[0]?.hex}
+                  groupHasHue={groupHasCoherentHue(members)}
                   memberBaseHues={memberBaseHues}
+                  memberRepresentatives={memberRepresentatives}
+                  memberGroupHasHue={memberGroupHasHue}
                   onChange={(settings) => {
                     commitGroupState((prev) => ({
                       ...prev,
@@ -844,6 +1382,14 @@ const App: React.FC = () => {
                 baseHue={colorGroups.find(g => g.id === tintModalGroupId)?.baseHue ?? 0}
                 currentSettings={tintOverrides[tintModalGroupId]}
                 colorMembers={colorGroups.find(g => g.id === tintModalGroupId)?.members ?? []}
+                representativeHex={colorGroups.find(g => g.id === tintModalGroupId)?.representativeHex
+                  ?? colorGroups.find(g => g.id === tintModalGroupId)?.members[0]?.hex}
+                groupHasHue={
+                  (() => {
+                    const group = colorGroups.find(g => g.id === tintModalGroupId);
+                    return group ? groupHasCoherentHue(group.members) : false;
+                  })()
+                }
                 onChange={(settings) => {
                   commitGroupState((prev) => {
                     const next = { ...prev.tintOverrides };

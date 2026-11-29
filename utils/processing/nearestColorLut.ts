@@ -1,39 +1,35 @@
 import type { PaletteColor } from '../../types';
-import { perceptualDistSq } from './distance';
+import { ColorKdTree } from './colorKdTree';
 
 export const NEAREST_LUT_BITS = 5;
 export const NEAREST_LUT_SIZE = 1 << NEAREST_LUT_BITS;
 
 /**
  * Build a 32x32x32 RGB lookup table mapping quantized source colors to the
- * nearest palette index. Building it once is much cheaper than scanning the
- * palette for every anti-aliased edge color.
+ * nearest palette index.
+ *
+ * A k-d tree over the palette answers each of the 32 768 cell queries in a
+ * handful of distance calculations instead of scanning the whole palette.
  */
 export function buildNearestColorLut(
   palette: PaletteColor[],
   bits: number = NEAREST_LUT_BITS
-): Uint16Array {
+): Uint32Array {
   const size = 1 << bits;
   const max = size - 1;
-  const lut = new Uint16Array(size * size * size);
+  const lut = new Uint32Array(size * size * size);
   if (palette.length === 0) return lut;
 
+  const tree = new ColorKdTree(palette);
   for (let r = 0; r < size; r++) {
     const rr = Math.round((r / max) * 255);
     for (let g = 0; g < size; g++) {
       const gg = Math.round((g / max) * 255);
+      let hint = -1;
       for (let b = 0; b < size; b++) {
         const bb = Math.round((b / max) * 255);
-        let bestIndex = 0;
-        let bestDistance = Infinity;
-        for (let i = 0; i < palette.length; i++) {
-          const distance = perceptualDistSq(rr, gg, bb, palette[i].r, palette[i].g, palette[i].b);
-          if (distance < bestDistance) {
-            bestDistance = distance;
-            bestIndex = i;
-          }
-        }
-        lut[(r << (bits * 2)) | (g << bits) | b] = bestIndex;
+        hint = tree.nearest(rr, gg, bb, hint);
+        lut[(r << (bits * 2)) | (g << bits) | b] = hint;
       }
     }
   }
@@ -42,7 +38,7 @@ export function buildNearestColorLut(
 }
 
 export function lookupNearestColor(
-  lut: Uint16Array,
+  lut: Uint32Array,
   r: number,
   g: number,
   b: number,

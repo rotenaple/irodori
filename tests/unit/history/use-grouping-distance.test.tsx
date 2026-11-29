@@ -44,6 +44,31 @@ describe('useGroupingDistance', () => {
     expect(state.colorGroups[0].totalCount).toBe(20);
   });
 
+  it('keeps every significant group when a low distance produces more than ten', () => {
+    const colors: ColorInstance[] = Array.from({ length: 15 }, (_, index) => {
+      const value = (index * 17) % 256;
+      const rgb = { r: value, g: (value + 80) % 256, b: (value + 160) % 256 };
+      return {
+        hex: `#${[rgb.r, rgb.g, rgb.b].map((v) => v.toString(16).padStart(2, '0')).join('')}`,
+        rgb,
+        count: 10,
+      };
+    });
+    let state = baseState();
+    const commit = vi.fn((updater: (current: GroupState) => GroupState) => {
+      state = updater(state);
+    });
+    const { result } = renderHook(() => useGroupingDistance({
+      fullColorList: colors,
+      totalSamples: colors.length * 10,
+      commitGroupState: commit,
+    }));
+
+    act(() => result.current.change(1));
+
+    expect(state.colorGroups.length).toBe(15);
+  });
+
   it('updates immediately without recording history during upload', () => {
     const commit = vi.fn();
     const { result } = renderHook(() => useGroupingDistance({

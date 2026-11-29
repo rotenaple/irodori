@@ -1,6 +1,6 @@
 import type { ColorGroup, PaletteColor } from '../../types';
 import { hexToRgb } from '../colorUtils';
-import { perceptualDistSq } from './distance';
+import { ColorKdTree } from './colorKdTree';
 
 export const packRgb = (r: number, g: number, b: number): number => (r << 16) | (g << 8) | b;
 
@@ -8,11 +8,11 @@ export interface PaletteIndex {
   paletteSize: number;
   groupCount: number;
   /** Palette index -> group index, or -1 when the entry is not part of a group. */
-  paletteToGroup: Int16Array;
+  paletteToGroup: Int32Array;
   /** Palette index -> compact key used by the edge/reconstruction passes. */
-  paletteToGroupKey: Int16Array;
+  paletteToGroupKey: Int32Array;
   /** Compact group key -> a representative palette index. */
-  groupKeyToPaletteIdx: Int16Array;
+  groupKeyToPaletteIdx: Int32Array;
   /** Exact source color -> palette index. */
   colorToPaletteIdx: Map<number, number>;
   /** Compact group key -> original RGB, used for edge decisions. */
@@ -25,6 +25,8 @@ export interface PaletteIndex {
   paletteB: Uint8Array;
   /** Compact group key -> palette indices belonging to that group. */
   groupPaletteIndices: number[][];
+  /** Compact group key -> exact nearest-colour index for that group's members. */
+  groupTrees: (ColorKdTree | undefined)[];
 }
 
 /**
@@ -41,24 +43,15 @@ export function nearestPaletteInGroup(
   g: number,
   b: number
 ): number {
-  const candidates = groupKey < index.groupCount
-    ? index.groupPaletteIndices[groupKey]
-    : [groupKey - index.groupCount];
+  if (groupKey >= index.groupCount) return groupKey - index.groupCount;
+  const candidates = index.groupPaletteIndices[groupKey];
   if (!candidates || candidates.length === 0) return 0;
+  if (candidates.length === 1) return candidates[0];
 
-  let best = candidates[0];
-  let bestDistance = Infinity;
-  for (const paletteIndex of candidates) {
-    const distance = perceptualDistSq(
-      r, g, b,
-      index.paletteR[paletteIndex], index.paletteG[paletteIndex], index.paletteB[paletteIndex]
-    );
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = paletteIndex;
-    }
-  }
-  return best;
+  const tree = index.groupTrees[groupKey];
+  if (!tree) return candidates[0];
+  const found = tree.nearest(r, g, b);
+  return found >= 0 ? found : candidates[0];
 }
 
 /**
@@ -78,8 +71,8 @@ export function buildPaletteIndex(
   const groupIndexById = new Map<string, number>();
   colorGroups.forEach((group, index) => groupIndexById.set(group.id, index));
 
-  const paletteToGroup = new Int16Array(paletteSize).fill(-1);
-  const paletteToGroupKey = new Int16Array(paletteSize);
+  const paletteToGroup = new Int32Array(paletteSize).fill(-1);
+  const paletteToGroupKey = new Int32Array(paletteSize);
   const colorToPaletteIdx = new Map<number, number>();
 
   for (let i = 0; i < paletteSize; i++) {
@@ -91,7 +84,7 @@ export function buildPaletteIndex(
   }
 
   const compactSize = groupCount + paletteSize;
-  const groupKeyToPaletteIdx = new Int16Array(compactSize).fill(-1);
+  const groupKeyToPaletteIdx = new Int32Array(compactSize).fill(-1);
   for (let i = 0; i < paletteSize; i++) {
     const key = paletteToGroupKey[i];
     if (groupKeyToPaletteIdx[key] === -1) groupKeyToPaletteIdx[key] = i;
@@ -109,6 +102,7 @@ export function buildPaletteIndex(
   const paletteG = new Uint8Array(paletteSize);
   const paletteB = new Uint8Array(paletteSize);
   const groupPaletteIndices: number[][] = Array.from({ length: compactSize }, () => []);
+  const groupTrees: (ColorKdTree | undefined)[] = new Array(compactSize);
 
   for (let i = 0; i < paletteSize; i++) {
     const key = groupCount + i;
@@ -157,6 +151,15 @@ export function buildPaletteIndex(
     }
   }
 
+  for (let key = 0; key < groupCount; key++) {
+    const members = groupPaletteIndices[key];
+    if (members.length > 1) {
+      // Pass the original palette indices explicitly: the tree returns
+      // palette indices, not positions within this group's member subset.
+      groupTrees[key] = new ColorKdTree(members.map((i) => palette[i]), members);
+    }
+  }
+
   return {
     paletteSize,
     groupCount,
@@ -171,5 +174,6 @@ export function buildPaletteIndex(
     paletteG,
     paletteB,
     groupPaletteIndices,
+    groupTrees,
   };
 }

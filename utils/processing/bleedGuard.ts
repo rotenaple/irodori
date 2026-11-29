@@ -5,7 +5,7 @@ export interface BleedGuardInput {
   width: number;
   height: number;
   /** Palette index per pixel. */
-  indices: Int16Array;
+  indices: Int32Array;
   /** Original RGBA pixels, used to score candidates. */
   pixels: Uint8ClampedArray;
   paletteIndex: PaletteIndex;
@@ -21,7 +21,7 @@ export interface BleedGuardInput {
  * they are never treated as "index 0" just because they were not visited by
  * the activity mask.
  */
-export function applyBleedGuard(input: BleedGuardInput): Int16Array {
+export function applyBleedGuard(input: BleedGuardInput): Int32Array {
   const {
     width,
     height,
@@ -39,14 +39,14 @@ export function applyBleedGuard(input: BleedGuardInput): Int16Array {
     colorB,
   } = paletteIndex;
 
-  const working = new Int16Array(indices);
-  const next = new Int16Array(indices);
+  const working = new Int32Array(indices);
+  const next = new Int32Array(indices);
   if (edgeProtection <= 0 || width < 3 || height < 3) return working;
 
   const activeMask = new Uint8Array(indices.length);
   const maxGroups = colorR.length;
   const localCounts = new Uint32Array(maxGroups);
-  const foundColors = new Uint16Array(maxGroups);
+  const foundColors = new Uint32Array(maxGroups);
   const stiffness = 1.0 - (vertexInertia / 100) * 0.8;
   const radius = edgeProtection > 85
     ? 5

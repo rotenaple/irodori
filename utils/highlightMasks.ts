@@ -41,9 +41,30 @@ export function buildHighlightMasks(
     }
   });
 
+  // Dense 32³ lookup avoids a Map lookup per pixel. A cell holding more than
+  // one member colour is marked ambiguous and falls back to the exact Map.
+  const cellLut = new Int32Array(32 * 32 * 32).fill(-1);
+  const cellColor = new Uint32Array(32 * 32 * 32);
+  for (const [color, groupIndex] of colorToGroup) {
+    const cell = ((color >>> 3) & 31) << 10 | ((color >>> 11) & 31) << 5 | ((color >>> 19) & 31);
+    if (cellLut[cell] === -1) {
+      cellLut[cell] = groupIndex;
+      cellColor[cell] = color;
+    } else if (cellColor[cell] !== color) {
+      cellLut[cell] = -2;
+    }
+  }
+
   const buckets: number[][] = colorGroups.map(() => []);
   for (let index = 0; index < sourceData.length; index++) {
-    const groupIndex = colorToGroup.get(sourceData[index]);
+    const color = sourceData[index];
+    const cell = ((color >>> 3) & 31) << 10 | ((color >>> 11) & 31) << 5 | ((color >>> 19) & 31);
+    const cellGroup = cellLut[cell];
+    const groupIndex = cellGroup === -2
+      ? colorToGroup.get(color)
+      : cellGroup >= 0 && cellColor[cell] === color
+        ? cellGroup
+        : undefined;
     if (groupIndex !== undefined) buckets[groupIndex].push(index);
   }
 

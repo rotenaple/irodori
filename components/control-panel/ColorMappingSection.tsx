@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ColorGroup, DraggedItem, RecolorMode, Supergroup, TintSettings } from '../../types';
+import type { ColorGroup, DraggedItem, ImageFeature, PixelRegion, RecolorMode, Supergroup, TintSettings } from '../../types';
 import { applyTintToHex } from '../../utils/colorUtils';
 import {
   addGroupToSupergroup,
@@ -13,6 +13,11 @@ import { SectionHeader, SliderControl } from './ControlPanelUi';
 interface ColorMappingSectionProps {
   image: string | null;
   colorGroups: ColorGroup[];
+  regions: PixelRegion[];
+  features: ImageFeature[];
+  onMoveFeature: (feature: ImageFeature, sourceGroupId: string, targetGroupId: string | 'new') => void;
+  onSelectFeature: (features: ImageFeature[]) => void;
+  onHoverFeature: (featureId: string | null) => void;
   manualLayerIds: string[];
   selectedInGroup: Record<string, string>;
   enabledGroups: Set<string>;
@@ -25,8 +30,6 @@ interface ColorMappingSectionProps {
   setColorGroupingDistance: (value: number) => void;
   disableRecoloring: boolean;
   setDisableRecoloring: (value: boolean) => void;
-  preserveShading: boolean;
-  setPreserveShading: (value: boolean) => void;
   recolorMode: RecolorMode;
   setRecolorMode: (value: RecolorMode) => void;
   onRecomputeGroups: () => void;
@@ -53,6 +56,8 @@ interface ColorMappingSectionProps {
 export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
   image,
   colorGroups,
+  regions,
+  features,
   manualLayerIds,
   selectedInGroup,
   enabledGroups,
@@ -65,8 +70,6 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
   setColorGroupingDistance,
   disableRecoloring,
   setDisableRecoloring,
-  preserveShading,
-  setPreserveShading,
   recolorMode,
   setRecolorMode,
   onRecomputeGroups,
@@ -74,6 +77,9 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
   onRemoveManualLayer,
   onEditTarget,
   onMoveColor,
+  onMoveFeature,
+  onSelectFeature,
+  onHoverFeature,
   onMergeGroups,
   setHoveredColor,
   hoveredGroupId,
@@ -89,6 +95,16 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
   toggleInfo,
   subcolorLimit,
 }) => {
+  const shapeStats = React.useMemo(() => {
+    const stats = new Map<string, { count: number; pixels: number }>();
+    for (const region of regions) {
+      const current = stats.get(region.colorGroupId) ?? { count: 0, pixels: 0 };
+      current.count += 1;
+      current.pixels += region.pixelCount;
+      stats.set(region.colorGroupId, current);
+    }
+    return stats;
+  }, [regions]);
   const [activeGroupPopup, setActiveGroupPopup] = useState<string | null>(null);
   const [activeSubcolorPopup, setActiveSubcolorPopup] = useState<{ groupId: string; colorHex: string } | null>(null);
   const supergroupIdRef = useRef(0);
@@ -146,6 +162,10 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
       colorOverrides={colorOverrides}
       tintOverrides={tintOverrides}
       colorGroups={colorGroups}
+      features={features}
+      image={image}
+      shapeStats={shapeStats.get(group.id)}
+      deletable={('deletable' in group && group.deletable === true) || manualLayerIds.includes(group.id)}
       supergroups={supergroups}
       totalSamples={totalSamples}
       subcolorLimit={subcolorLimit}
@@ -163,6 +183,9 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
         onEditTarget,
         onMergeGroups,
         onMoveColor,
+        onMoveFeature,
+        onSelectFeature,
+        onHoverFeature,
         onRemoveManualLayer,
         onMobileViewToggle,
         onOpenTint: (id) => setTintModalGroupId(id),
@@ -238,6 +261,7 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
             <SliderControl
               label="Color Grouping"
               value={colorGroupingDistance}
+              min={10}
               max={100}
               step={5}
               onChange={setColorGroupingDistance}
@@ -248,34 +272,6 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
               unit=""
             />
           </div>
-          <div className="mt-2 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <span className="text-2xs font-bold uppercase tracking-wide text-ink">Preserve Shading</span>
-              <button
-                onClick={() => toggleInfo('preserveshading')}
-                aria-label="About Preserve Shading"
-                className={`text-accent transition-colors ${activeInfos.has('preserveshading') ? '' : 'opacity-70'}`}
-              >
-                <i className="fa-solid fa-circle-info"></i>
-              </button>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={preserveShading}
-              data-testid="preserve-shading"
-              onClick={() => setPreserveShading(!preserveShading)}
-              className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 ${preserveShading ? 'bg-accent' : 'bg-slate-300'}`}
-            >
-              <span className={`block w-4 h-4 bg-white rounded-full shadow-sm transform transition-transform ${preserveShading ? 'translate-x-4' : 'translate-x-0'}`} />
-            </button>
-          </div>
-          {activeInfos.has('preserveshading') && (
-            <p className="text-2xs text-slate-500 leading-tight mt-1">
-              Keeps the folds and wave shadows inside a group. Each shade is remapped from the group’s
-              representative colour to the chosen target instead of being flattened to one flat colour.
-            </p>
-          )}
           <p className="text-2xs text-slate-500 leading-tight mt-2">
             Drag groups or colours to merge and move them. On touch, use the group and colour action menus instead.
           </p>
@@ -334,7 +330,11 @@ export const ColorMappingSection: React.FC<ColorMappingSectionProps> = ({
 
         {([
           ...colorGroups,
-          ...manualLayerIds.map((id) => ({ id, isManual: true as const })),
+          ...manualLayerIds
+            // Shape groups created via Adjust are already real ColorGroups;
+            // render them once, from that list.
+            .filter((id) => !colorGroups.some((group) => group.id === id))
+            .map((id) => ({ id, isManual: true as const })),
         ] as GroupCardItem[])
           .filter((item) => !supergroups.some((supergroup) => supergroup.memberGroupIds.includes(item.id)))
           .map((item) => renderGroupItem(item))}

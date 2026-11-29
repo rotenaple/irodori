@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import type { ColorGroup, DraggedItem, RecolorMode, Supergroup, TintSettings } from '../types';
-import { applyTintToHex } from '../utils/colorUtils';
+import type { ColorGroup, DraggedItem, ImageFeature, RecolorMode, Supergroup, TintSettings } from '../types';
+import { applyTintToHex, groupHasCoherentHue } from '../utils/colorUtils';
 
 export type GroupCardItem = ColorGroup | { id: string; isManual: true };
 
@@ -8,6 +8,9 @@ export interface ColorGroupCardActions {
   onEditTarget: (id: string, type: 'original' | 'recolor') => void;
   onMergeGroups: (sourceGroupId: string, targetGroupId: string) => void;
   onMoveColor: (colorHex: string, sourceGroupId: string, targetGroupId: string | 'new') => void;
+  onMoveFeature: (feature: ImageFeature, sourceGroupId: string, targetGroupId: string | 'new') => void;
+  onSelectFeature: (features: ImageFeature[]) => void;
+  onHoverFeature: (featureId: string | null) => void;
   onRemoveManualLayer: (id: string) => void;
   onMobileViewToggle: (id: string, type: 'group' | 'color') => void;
   onOpenTint: (id: string) => void;
@@ -27,6 +30,10 @@ export interface ColorGroupCardProps {
   colorOverrides: Record<string, string>;
   tintOverrides: Record<string, TintSettings>;
   colorGroups: ColorGroup[];
+  features: ImageFeature[];
+  image: string | null;
+  shapeStats?: { count: number; pixels: number };
+  deletable?: boolean;
   supergroups: Supergroup[];
   totalSamples: number;
   subcolorLimit: number;
@@ -53,6 +60,10 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
   colorOverrides,
   tintOverrides,
   colorGroups,
+  features,
+  image,
+  shapeStats,
+  deletable = false,
   supergroups,
   totalSamples,
   subcolorLimit,
@@ -70,6 +81,8 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
 }) => {
   const [expanded, setExpanded] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [activeFeatureMenu, setActiveFeatureMenu] = useState<string | null>(null);
+  const [showAllParts, setShowAllParts] = useState(false);
 
   const isManual = 'isManual' in group && group.isManual === true;
   const colorGroup = isManual ? null : (group as ColorGroup);
@@ -82,7 +95,11 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
   const groupTint = tintOverrides[group.id]
     ?? supergroups.find((supergroup) => supergroup.tint && supergroup.memberGroupIds.includes(group.id))?.tint;
   const tintedColor = groupTint && !isManual
-    ? applyTintToHex(sourceColor, colorGroup?.baseHue ?? 0, groupTint)
+    ? applyTintToHex(sourceColor, colorGroup?.baseHue ?? 0, {
+        ...groupTint,
+        representativeHex: colorGroup?.representativeHex ?? sourceColor,
+        groupHasHue: colorGroup ? groupHasCoherentHue(colorGroup.members) : false,
+      })
     : undefined;
   const displayTarget = overrideColor || tintedColor;
   // One editor button serves both modes: it opens the colour picker in Palette
@@ -106,11 +123,16 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
         }
         ${isSupergroupMember ? 'ml-0' : ''}
         ${isBeingDragged ? 'opacity-50' : ''}
-        ${dragOver && draggedItem?.type === 'color' ? 'ring-2 ring-blue-400' : ''}
+        ${dragOver && (draggedItem?.type === 'color' || draggedItem?.type === 'feature') ? 'ring-2 ring-blue-400' : ''}
       `}
       data-testid="color-group"
       onMouseEnter={() => setHoveredGroupId(group.id)}
-      onMouseLeave={() => setHoveredGroupId(null)}
+      onMouseLeave={(event) => {
+        // Moving between a card and its parts should not clear the preview.
+        const next = event.relatedTarget;
+        if (next instanceof Node && event.currentTarget.contains(next)) return;
+        setHoveredGroupId(null);
+      }}
       draggable
       onDragStart={(event) => {
         event.dataTransfer.setData('text/plain', group.id);
@@ -127,6 +149,10 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
         setDragOver(false);
         if (draggedItem?.type === 'color' && draggedItem.colorHex && draggedItem.groupId !== group.id) {
           actions.onMoveColor(draggedItem.colorHex, draggedItem.groupId, group.id);
+          setDraggedItem(null);
+        } else if (draggedItem?.type === 'feature' && draggedItem.featureId && draggedItem.groupId !== group.id) {
+          const feature = features.find((candidate) => candidate.id === draggedItem.featureId);
+          if (feature) actions.onMoveFeature(feature, draggedItem.groupId, group.id);
           setDraggedItem(null);
         }
       }}
@@ -232,6 +258,7 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
         <div className="touch-only-actions gap-tight">
         <div className="relative ml-1">
           <button
+            data-testid="group-action-btn"
             onClick={(event) => {
               event.stopPropagation();
               setActiveGroupPopup(activeGroupPopup === group.id ? null : group.id);
@@ -365,18 +392,101 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
               <i className="fa-solid fa-arrow-right-from-bracket text-xs"></i>
             </button>
           )}
-          {isManual && (
+          {(isManual || deletable) && (
             <button
               onClick={() => actions.onRemoveManualLayer(group.id)}
+              data-testid="delete-group"
               className="w-8 h-8 rounded-md flex items-center justify-center transition-all active:scale-95 shadow-sm border border-black/5 bg-white text-slate-400 hover:text-red-600 hover:bg-red-50"
-              title="Delete Manual Group"
-              aria-label="Delete manual layer"
+              title="Delete group"
+              aria-label="Delete group"
             >
               <i className="fa-solid fa-trash text-xs"></i>
             </button>
           )}
         </div>
       </div>
+
+      {shapeStats && shapeStats.count > 0 && (
+        <div data-testid="group-shapes" className="pl-7 pb-1 text-2xs text-slate-500 font-medium">
+          <i className="fa-solid fa-shapes mr-1 text-accent"></i>
+          {shapeStats.count} {shapeStats.count === 1 ? 'shape' : 'shapes'} · {shapeStats.pixels.toLocaleString()} px
+        </div>
+      )}
+
+      {'featureIds' in group && group.featureIds && group.featureIds.length > 0 && (
+        <div className="pl-7 pb-1" data-testid="group-features">
+          <div className="text-2xs text-slate-400 mb-1">Detected parts — drag to another group</div>
+          <div className="flex flex-wrap gap-1">
+            {(showAllParts ? group.featureIds : group.featureIds.slice(0, 6)).map((featureId) => {
+              const feature = features.find((candidate) => candidate.id === featureId);
+              if (!feature) return null;
+              return (
+                <div key={featureId} className="relative">
+                  <button
+                    data-testid="group-feature-chip"
+                    draggable
+                    onDragStart={(event) => {
+                      event.stopPropagation();
+                      setDraggedItem({ type: 'feature', featureId, groupId: group.id });
+                    }}
+                    onMouseEnter={() => actions.onHoverFeature(featureId)}
+                    onMouseLeave={() => actions.onHoverFeature(null)}
+                    onClick={() => setActiveFeatureMenu(activeFeatureMenu === featureId ? null : featureId)}
+                    title={`${featureId} · ${feature.pixelCount} px`}
+                    className="flex items-center gap-1 px-1.5 py-1 rounded border border-slate-200 bg-white hover:border-blue-400 text-2xs text-slate-600"
+                  >
+                    <FeatureChipThumb feature={feature} image={image} />
+                    {feature.pixelCount > 999 ? `${(feature.pixelCount / 1000).toFixed(1)}k` : feature.pixelCount}
+                  </button>
+                  {activeFeatureMenu === featureId && (
+                    <div className="absolute left-0 top-full z-50 mt-1 w-36 bg-white border border-slate-200 rounded-lg shadow-xl p-1">
+                      {colorGroups.filter((candidate) => candidate.id !== group.id).map((candidate) => (
+                        <button
+                          key={candidate.id}
+                          onClick={() => {
+                            actions.onMoveFeature(feature, group.id, candidate.id);
+                            setActiveFeatureMenu(null);
+                          }}
+                          className="w-full text-left px-2 py-1 rounded text-2xs hover:bg-slate-100 truncate"
+                        >
+                          {candidate.id}
+                        </button>
+                      ))}
+                      <button
+                        onClick={() => {
+                          actions.onSelectFeature([feature]);
+                          setActiveFeatureMenu(null);
+                        }}
+                        className="w-full text-left px-2 py-1 rounded text-2xs text-sky-700 font-bold hover:bg-slate-100"
+                      >
+                        Select on image
+                      </button>
+                      <button
+                        onClick={() => {
+                          actions.onMoveFeature(feature, group.id, 'new');
+                          setActiveFeatureMenu(null);
+                        }}
+                        className="w-full text-left px-2 py-1 rounded text-2xs text-accent font-bold hover:bg-slate-100"
+                      >
+                        + New group
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {group.featureIds.length > 6 && (
+            <button
+              data-testid="group-parts-toggle"
+              onClick={() => setShowAllParts((value) => !value)}
+              className="mt-1 text-2xs font-bold uppercase tracking-widest text-slate-500 hover:text-ink"
+            >
+              {showAllParts ? 'Show fewer parts' : `Show ${group.featureIds.length - 6} more parts`}
+            </button>
+          )}
+        </div>
+      )}
 
       {!isManual && colorGroup && colorGroup.members.length > 0 && (
         <div className="pl-7">
@@ -485,3 +595,70 @@ export const ColorGroupCard: React.FC<ColorGroupCardProps> = ({
     </div>
   );
 };
+
+/**
+ * Tiny cropped preview of a detected part. Every thumbnail shares one decoded,
+ * downscaled source image, so 45 chips do not each decode a full-size image.
+ */
+const thumbSourceCache = new Map<string, HTMLCanvasElement>();
+function getThumbSource(image: string): HTMLCanvasElement | null {
+  const cached = thumbSourceCache.get(image);
+  if (cached) return cached;
+  if (thumbSourceCache.size > 4) thumbSourceCache.clear();
+  const canvas = document.createElement('canvas');
+  const img = new Image();
+  img.onload = () => {
+    const scale = Math.min(1, 256 / Math.max(img.width, img.height));
+    canvas.width = Math.max(1, Math.round(img.width * scale));
+    canvas.height = Math.max(1, Math.round(img.height * scale));
+    canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
+  };
+  img.src = image;
+  thumbSourceCache.set(image, canvas);
+  return canvas;
+}
+
+const FeatureChipThumb: React.FC<{ feature: ImageFeature; image: string | null }> = React.memo(({ feature, image }) => {
+  const canvasRef = React.useRef<HTMLCanvasElement>(null);
+  React.useEffect(() => {
+    if (!image) return;
+    let frame = 0;
+    const draw = () => {
+      const source = getThumbSource(image);
+      const canvas = canvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (!source || !source.width || !canvas || !ctx) {
+        if (frame < 120) frame = requestAnimationFrame(draw);
+        return;
+      }
+      const size = 18;
+      canvas.width = size;
+      canvas.height = size;
+      const bw = Math.max(1, feature.bbox.x1 - feature.bbox.x0 + 1);
+      const bh = Math.max(1, feature.bbox.y1 - feature.bbox.y0 + 1);
+      const scale = Math.min(size / bw, size / bh);
+      const ox = (size - bw * scale) / 2;
+      const oy = (size - bh * scale) / 2;
+      const sx = feature.bbox.x0 * (source.width / (feature.sourceWidth || source.width));
+      const sy = feature.bbox.y0 * (source.height / (feature.sourceHeight || source.height));
+      const sw = bw * (source.width / (feature.sourceWidth || source.width));
+      const sh = bh * (source.height / (feature.sourceHeight || source.height));
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(source, sx, sy, sw, sh, ox, oy, bw * scale, bh * scale);
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.5)';
+      let drawn = 0;
+      for (const span of feature.spans) {
+        if (drawn++ > 5000) break;
+        ctx.fillRect(
+          ox + (span.x0 - feature.bbox.x0) * scale,
+          oy + (span.y - feature.bbox.y0) * scale,
+          Math.max(1, (span.x1 - span.x0 + 1) * scale),
+          Math.max(1, scale)
+        );
+      }
+    };
+    draw();
+    return () => cancelAnimationFrame(frame);
+  }, [feature, image]);
+  return <canvas ref={canvasRef} className="w-[18px] h-[18px] rounded-sm border border-black/10" />;
+});

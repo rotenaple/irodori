@@ -3,11 +3,29 @@ import {
   findGroupStateViolations,
   mergeGroups,
   moveColorToGroup,
+  moveFeatureToGroup,
   recomputeGroups,
+  removeLayerOrGroup,
   removeManualLayer,
+  mergeColorInstances,
   type GroupState,
 } from '../../../utils/groupOperations';
-import type { ColorInstance, ColorGroup, Supergroup } from '../../../types';
+import type { ColorInstance, ColorGroup, ImageFeature, Supergroup } from '../../../types';
+
+describe('mergeColorInstances', () => {
+  it('accumulates counts for colours shared by a selection and a group', () => {
+    const merged = mergeColorInstances(
+      [{ hex: '#ff0000', rgb: { r: 255, g: 0, b: 0 }, count: 10 }],
+      [
+        { hex: '#FF0000', rgb: { r: 255, g: 0, b: 0 }, count: 4 },
+        { hex: '#00ff00', rgb: { r: 0, g: 255, b: 0 }, count: 2 },
+      ]
+    );
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({ hex: '#ff0000', count: 14 });
+    expect(merged[1]).toMatchObject({ hex: '#00ff00', count: 2 });
+  });
+});
 
 const red: ColorInstance = { hex: '#ff0000', rgb: { r: 255, g: 0, b: 0 }, count: 10 };
 const darkRed: ColorInstance = { hex: '#aa0000', rgb: { r: 170, g: 0, b: 0 }, count: 2 };
@@ -33,6 +51,7 @@ function baseState(): GroupState {
       group('a', [red, darkRed], '#ff0000'),
       group('b', [blue], '#0000ff'),
     ],
+    regions: [],
     manualLayerIds: ['manual-1'],
     selectedInGroup: {
       a: '#ff0000',
@@ -162,6 +181,34 @@ describe('group operations', () => {
     expect(transferred.colorOverrides.a).toBe('#222222');
   });
 
+  it('keeps spatial children when groups are merged', () => {
+    const state = baseState();
+    state.colorGroups[0].featureIds = ['part-a', 'part-b'];
+    state.colorGroups[0].regionIds = ['region-a'];
+    state.colorGroups[1].featureIds = ['part-c'];
+    state.colorGroups[1].regionIds = ['region-b'];
+    state.regions = [
+      {
+        id: 'region-a', label: 1, colorGroupId: 'a', memberHex: '#ff0000',
+        bbox: { x0: 0, y0: 0, x1: 0, y1: 0 }, centroid: { x: 0, y: 0 },
+        pixelCount: 1, spans: [{ y: 0, x0: 0, x1: 0 }],
+      },
+      {
+        id: 'region-b', label: 2, colorGroupId: 'b', memberHex: '#0000ff',
+        bbox: { x0: 1, y0: 0, x1: 1, y1: 0 }, centroid: { x: 1, y: 0 },
+        pixelCount: 1, spans: [{ y: 0, x0: 1, x1: 1 }],
+      },
+    ];
+
+    const next = mergeGroups(state, 'b', 'a');
+
+    expectValid(next);
+    expect(next.colorGroups).toHaveLength(1);
+    expect(next.colorGroups[0].featureIds).toEqual(['part-a', 'part-b', 'part-c']);
+    expect(next.colorGroups[0].regionIds).toEqual(['region-a', 'region-b']);
+    expect(next.regions.map((region) => region.colorGroupId)).toEqual(['a', 'a']);
+  });
+
   it('recompute removes groups that no longer receive colors and cleans references', () => {
     const state = baseState();
     state.selectedInGroup.a = '#ff0000';
@@ -189,5 +236,60 @@ describe('group operations', () => {
     expect(next.enabledGroups.has('manual-1')).toBe(false);
     expect(next.selectedInGroup['manual-1']).toBeUndefined();
     expect(next.colorOverrides['manual-1']).toBeUndefined();
+  });
+
+  it('creates a deletable feature group without polluting manual layers', () => {
+    const state = baseState();
+    const feature: ImageFeature = {
+      id: 'feature-1',
+      spans: [{ y: 0, x0: 0, x1: 4 }],
+      bbox: { x0: 0, y0: 0, x1: 4, y1: 0 },
+      centroid: { x: 2, y: 0 },
+      pixelCount: 5,
+      meanHex: '#ff0000',
+      touchesBorder: false,
+      area: 'top',
+    };
+    const next = moveFeatureToGroup(state, feature, 'a', 'new');
+    const created = next.colorGroups[next.colorGroups.length - 1];
+
+    expectValid(next);
+    expect(created.deletable).toBe(true);
+    expect(created.featureIds).toEqual(['feature-1']);
+    expect(next.manualLayerIds).toEqual(state.manualLayerIds);
+  });
+
+  it('deletes a real shape group and its regions', () => {
+    const state = baseState();
+    state.colorGroups[0].deletable = true;
+    state.colorGroups[0].regionIds = ['region-a'];
+    state.regions = [{
+      id: 'region-a', label: 1, colorGroupId: 'a', memberHex: '#ff0000',
+      bbox: { x0: 0, y0: 0, x1: 0, y1: 0 }, centroid: { x: 0, y: 0 },
+      pixelCount: 1, spans: [{ y: 0, x0: 0, x1: 0 }],
+    }];
+    const next = removeLayerOrGroup(state, 'a');
+
+    expectValid(next);
+    expect(next.colorGroups.some((group) => group.id === 'a')).toBe(false);
+    expect(next.regions).toEqual([]);
+    expect(next.enabledGroups.has('a')).toBe(false);
+  });
+
+  it('re-homes the last colour move instead of deleting its shapes', () => {
+    const state = baseState();
+    state.colorGroups[1].regionIds = ['region-b'];
+    state.regions = [{
+      id: 'region-b', label: 1, colorGroupId: 'b', memberHex: '#0000ff',
+      bbox: { x0: 0, y0: 0, x1: 0, y1: 0 }, centroid: { x: 0, y: 0 },
+      pixelCount: 1, spans: [{ y: 0, x0: 0, x1: 0 }],
+    }];
+
+    const next = moveColorToGroup(state, '#0000ff', 'b', 'a');
+
+    expectValid(next);
+    expect(next.colorGroups.some((group) => group.id === 'b')).toBe(false);
+    expect(next.regions[0].colorGroupId).toBe('a');
+    expect(next.colorGroups.find((group) => group.id === 'a')?.regionIds).toContain('region-b');
   });
 });

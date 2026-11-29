@@ -132,8 +132,8 @@ describe('buildPalette', () => {
       supergroups: [{ id: 'sg', label: 'sg', memberGroupIds: ['g1'], tint }],
     });
 
-    expect(explicit.g1).toEqual(tint);
-    expect(fromSupergroup.g1).toEqual(tint);
+    expect(explicit.g1).toMatchObject({ ...tint, representativeHex: '#ff0000' });
+    expect(fromSupergroup.g1).toMatchObject({ ...tint, representativeHex: '#ff0000' });
   });
 
   it('includes manual layers represented only by a selected colour', () => {

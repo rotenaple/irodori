@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { ColorGroup, PixelArtConfig, RecolorMode, Supergroup, TintSettings } from '../types';
+import type { ColorGroup, DraggedItem, ImageFeature, PixelArtConfig, PixelRegion, RecolorMode, Supergroup, TintSettings } from '../types';
 import { CleanupQualitySection } from './control-panel/CleanupQualitySection';
+import { HoverPreview } from './control-panel/HoverPreview';
 import { ColorMappingSection } from './control-panel/ColorMappingSection';
 import { OutputSizeSection } from './control-panel/OutputSizeSection';
 import { PixelArtSection } from './control-panel/PixelArtSection';
@@ -28,6 +29,12 @@ interface ControlPanelProps {
   imageDimensions: { width: number; height: number } | null;
   onImageUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
   colorGroups: ColorGroup[];
+  regions: PixelRegion[];
+  features: ImageFeature[];
+  onSelectFeature: (features: ImageFeature[]) => void;
+  onMoveFeature: (feature: ImageFeature, sourceGroupId: string, targetGroupId: string | 'new') => void;
+  onHoverFeature: (featureId: string | null) => void;
+  hoveredFeatureId: string | null;
   manualLayerIds: string[];
   selectedInGroup: Record<string, string>;
   enabledGroups: Set<string>;
@@ -42,8 +49,8 @@ interface ControlPanelProps {
   setHoveredColor: (hex: string | null) => void;
   hoveredGroupId: string | null;
   setHoveredGroupId: (id: string | null) => void;
-  draggedItem: { type: 'color' | 'group'; colorHex?: string; groupId: string } | null;
-  setDraggedItem: (item: { type: 'color' | 'group'; colorHex?: string; groupId: string } | null) => void;
+  draggedItem: DraggedItem | null;
+  setDraggedItem: (item: DraggedItem | null) => void;
   totalSamples: number;
   disableScaling: boolean;
   setDisableScaling: (v: boolean) => void;
@@ -51,8 +58,6 @@ interface ControlPanelProps {
   setDisablePostProcessing: (v: boolean) => void;
   disableRecoloring: boolean;
   setDisableRecoloring: (v: boolean) => void;
-  preserveShading: boolean;
-  setPreserveShading: (v: boolean) => void;
   recolorMode: RecolorMode;
   setRecolorMode: (v: RecolorMode) => void;
   isSvg: boolean;
@@ -72,16 +77,19 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   vertexInertia, setVertexInertia, edgeProtection, setEdgeProtection, colorGroupingDistance, setColorGroupingDistance,
   alphaSmoothness, setAlphaSmoothness, hasTransparency, preserveTransparency, setPreserveTransparency,
   image, onImageUpload, imageDimensions,
-  colorGroups, manualLayerIds, selectedInGroup, enabledGroups, setEnabledGroups, colorOverrides,
+  colorGroups, regions, features, onSelectFeature, onMoveFeature, onHoverFeature, hoveredFeatureId, manualLayerIds, selectedInGroup, enabledGroups, setEnabledGroups, colorOverrides,
   onAddManualLayer, onRemoveManualLayer, onEditTarget, onMoveColor, onMergeGroups, onRecomputeGroups,
   setHoveredColor, hoveredGroupId, setHoveredGroupId, draggedItem, setDraggedItem, totalSamples,
   disableScaling, setDisableScaling, disablePostProcessing, setDisablePostProcessing,
-  disableRecoloring, setDisableRecoloring, preserveShading, setPreserveShading,
+  disableRecoloring, setDisableRecoloring,
   recolorMode, setRecolorMode, isSvg, mobileViewTarget, onMobileViewToggle,
   pixelArtConfig, setPixelArtConfig, tintOverrides, setTintModalGroupId,
   supergroups, setSupergroups, activeTab = 'original',
 }) => {
   const [activeInfos, setActiveInfos] = useState<Set<string>>(new Set());
+  // On phones the fine-tuning sliders are the bulk of the scroll. Keep them
+  // collapsed until asked for; desktop always shows them.
+  const [showFineTuning, setShowFineTuning] = useState(false);
   const [subcolorLimit, setSubcolorLimit] = useState(16);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -145,6 +153,16 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         toggleInfo={toggleInfo}
       />
 
+      <button
+        data-testid="fine-tuning-toggle"
+        onClick={() => setShowFineTuning((value) => !value)}
+        className="md:hidden flex items-center justify-between w-full px-3 py-2 rounded-lg border border-ink/10 bg-white text-2xs font-bold uppercase tracking-widest text-ink"
+        aria-expanded={showFineTuning}
+      >
+        <span><i className="fa-solid fa-sliders mr-2"></i>Fine tuning</span>
+        <i className={`fa-solid fa-chevron-${showFineTuning ? 'up' : 'down'}`}></i>
+      </button>
+      <div className={showFineTuning ? 'flex flex-col gap-panel' : 'hidden md:flex md:flex-col md:gap-panel'}>
       <CleanupQualitySection
         denoiseRadius={denoiseRadius}
         setDenoiseRadius={setDenoiseRadius}
@@ -186,9 +204,25 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         toggleInfo={toggleInfo}
       />
 
+      </div>
+
+      <HoverPreview
+        image={image}
+        hoveredGroupId={hoveredGroupId}
+        hoveredFeatureId={hoveredFeatureId}
+        colorGroups={colorGroups}
+        features={features}
+        regions={regions}
+      />
+
       <ColorMappingSection
         image={image}
         colorGroups={colorGroups}
+        regions={regions}
+        features={features}
+        onMoveFeature={onMoveFeature}
+        onSelectFeature={onSelectFeature}
+        onHoverFeature={onHoverFeature}
         manualLayerIds={manualLayerIds}
         selectedInGroup={selectedInGroup}
         enabledGroups={enabledGroups}
@@ -201,8 +235,6 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
         setColorGroupingDistance={setColorGroupingDistance}
         disableRecoloring={disableRecoloring}
         setDisableRecoloring={setDisableRecoloring}
-        preserveShading={preserveShading}
-        setPreserveShading={setPreserveShading}
         recolorMode={recolorMode}
         setRecolorMode={setRecolorMode}
         onRecomputeGroups={onRecomputeGroups}

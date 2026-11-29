@@ -39,7 +39,7 @@ function makeInput(width: number, height: number, indices: number[]) {
   return {
     width,
     height,
-    indices: new Int16Array(indices),
+    indices: new Int32Array(indices),
     pixels,
     paletteIndex: index,
     edgeProtection: 100,

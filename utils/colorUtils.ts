@@ -114,49 +114,188 @@ export const shiftHue = (h: number, shift: number): number => {
   return result;
 };
 
+const srgbToLinear = (c: number): number =>
+  c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+
+const linearToSrgb = (c: number): number =>
+  c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+
+interface Oklab { L: number; a: number; b: number; }
+
+/** RGB (0-255) -> Oklab. Oklab's L is perceptual lightness. */
+const rgbToOklab = (r: number, g: number, b: number): Oklab => {
+  const lr = srgbToLinear(r / 255);
+  const lg = srgbToLinear(g / 255);
+  const lb = srgbToLinear(b / 255);
+  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+  const l_ = Math.cbrt(l), m_ = Math.cbrt(m), s_ = Math.cbrt(s);
+  return {
+    L: 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+  };
+};
+
+const oklabToLinearRgb = (lab: Oklab): ColorRGB => {
+  const l_ = lab.L + 0.3963377774 * lab.a + 0.2158037573 * lab.b;
+  const m_ = lab.L - 0.1055613458 * lab.a - 0.0638541728 * lab.b;
+  const s_ = lab.L - 0.0894841775 * lab.a - 1.2914855480 * lab.b;
+  const l = l_ ** 3, m = m_ ** 3, s = s_ ** 3;
+  return {
+    r: 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    g: -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    b: -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+  };
+};
+
+/** Convert Oklab to RGB, reducing chroma until the colour fits in sRGB. */
+const oklabToRgb = (lab: Oklab): ColorRGB => {
+  let a = lab.a, b = lab.b;
+  let linear = oklabToLinearRgb({ L: lab.L, a, b });
+  for (let i = 0; i < 12 && (linear.r < -0.001 || linear.r > 1.001 || linear.g < -0.001 || linear.g > 1.001 || linear.b < -0.001 || linear.b > 1.001); i++) {
+    a *= 0.92;
+    b *= 0.92;
+    linear = oklabToLinearRgb({ L: lab.L, a, b });
+  }
+  return {
+    r: Math.round(Math.max(0, Math.min(1, linearToSrgb(linear.r))) * 255),
+    g: Math.round(Math.max(0, Math.min(1, linearToSrgb(linear.g))) * 255),
+    b: Math.round(Math.max(0, Math.min(1, linearToSrgb(linear.b))) * 255),
+  };
+};
+
+/** Perceptual chroma magnitude — unlike HSL saturation, stays small for near-whites. */
+export const colorChroma = (r: number, g: number, b: number): number => {
+  const lab = rgbToOklab(r, g, b);
+  return Math.hypot(lab.a, lab.b);
+};
+
+/** Chromatic direction in Oklab for a given HSL hue (cached per 0.1°). */
+const directionCache = new Map<number, { a: number; b: number }>();
+const oklabHueDirection = (hue: number): { a: number; b: number } => {
+  const key = Math.round(hue * 10) / 10;
+  const cached = directionCache.get(key);
+  if (cached) return cached;
+  const saturated = hslToRgb(hue, 100, 50);
+  const lab = rgbToOklab(saturated.r, saturated.g, saturated.b);
+  const length = Math.hypot(lab.a, lab.b) || 1;
+  const direction = { a: lab.a / length, b: lab.b / length };
+  // Bounded so a pathological image cannot grow this forever.
+  if (directionCache.size > 8192) directionCache.clear();
+  directionCache.set(key, direction);
+  return direction;
+};
+
+const neutralRepresentativeCache = new Map<string, boolean>();
+const representativeIsNeutral = (hex: string): boolean => {
+  const cached = neutralRepresentativeCache.get(hex);
+  if (cached !== undefined) return cached;
+  const rep = hexToRgb(hex);
+  const lab = rep ? rgbToOklab(rep.r, rep.g, rep.b) : null;
+  const neutral = lab ? Math.hypot(lab.a, lab.b) < 0.02 : false;
+  if (neutralRepresentativeCache.size > 2048) neutralRepresentativeCache.clear();
+  neutralRepresentativeCache.set(hex, neutral);
+  return neutral;
+};
+
+/** Precomputed source colour, reused for every nearby group's tint. */
+export interface TintSource {
+  r: number;
+  g: number;
+  b: number;
+  L: number;
+  okA: number;
+  okB: number;
+  chroma: number;
+  /** HSL hue, used only to preserve a member's offset from the group hue. */
+  hue: number;
+}
+
+/** Convert a source pixel once before applying several group tints. */
+export const prepareTintSource = (
+  r: number,
+  g: number,
+  b: number,
+  out?: TintSource
+): TintSource => {
+  const lab = rgbToOklab(r, g, b);
+  const hsl = rgbToHsl(r, g, b);
+  const target = out ?? ({} as TintSource);
+  target.r = r;
+  target.g = g;
+  target.b = b;
+  target.L = lab.L;
+  target.okA = lab.a;
+  target.okB = lab.b;
+  target.chroma = Math.hypot(lab.a, lab.b);
+  target.hue = hsl.h;
+  return target;
+};
+
 /**
- * Apply full tint settings to an RGB color.
- * Includes hue shift, saturation adjustment, lightness adjustment, and force.
+ * Apply a tint to an already-converted source colour. This is the hot path
+ * used by the raster worker: the source Oklab/HSL conversion is shared by
+ * every nearby group instead of being repeated per group per pixel.
+ */
+export const applyTintToPrepared = (
+  source: TintSource,
+  baseHue: number,
+  tint: TintSettings
+): ColorRGB => {
+  if (tint.isIdentity) return { r: source.r, g: source.g, b: source.b };
+
+  const sourceChroma = source.chroma;
+  const neutralThreshold = 0.025;
+  const isNeutral = sourceChroma < neutralThreshold;
+  let chroma = sourceChroma;
+  if (isNeutral && tint.representativeHex && representativeIsNeutral(tint.representativeHex)) {
+    // An explicit tint on an achromatic group must produce colour even if the
+    // user only moved the hue slider (saturation stays at 0).
+    const boost = Math.max(0, Math.min(100, tint.saturation)) / 100;
+    chroma = Math.max(chroma, 0.06 + boost * 0.08);
+  }
+
+  // Only apply per-member hue offsets for groups with a coherent hue. A
+  // mostly-neutral group's "average hue" is noise from tiny colour casts.
+  const hueOffset = !isNeutral && tint.groupHasHue !== false
+    ? getHueDifference(baseHue, source.hue)
+    : 0;
+  const direction = oklabHueDirection(shiftHue(tint.hue, hueOffset));
+  const saturationScale = 1 + (tint.saturation / 100) * (tint.saturationForce / 100);
+  const targetChroma = chroma * Math.max(0, saturationScale);
+
+  const hueForce = tint.hueForce / 100;
+  const targetA = direction.a * targetChroma;
+  const targetB = direction.b * targetChroma;
+  const newA = source.okA + (targetA - source.okA) * hueForce;
+  const newB = source.okB + (targetB - source.okB) * hueForce;
+
+  const lightnessOffset = (tint.lightness / 100) * (tint.lightnessForce / 100) * 0.4;
+  const newL = Math.max(0, Math.min(1, source.L + lightnessOffset));
+
+  return oklabToRgb({ L: newL, a: newA, b: newB });
+};
+
+/**
+ * Apply a tint while preserving perceptual lightness.
+ *
+ * The user only chooses a target hue. The source colour's lightness (Oklab L)
+ * is kept, so dark folds and thin outlines stay dark and highlights stay
+ * bright. Chroma is carried over from the source, so a muted member stays
+ * muted. Advanced sliders remain available as offsets for power users.
  *
  * This is the single tint implementation used by the UI preview, SVG export,
  * and raster worker. Keeping one implementation prevents preview/output drift.
  */
 export const applyTintToRgb = (rgb: ColorRGB, baseHue: number, tint: TintSettings): ColorRGB => {
-  const hsl = rgbToHsl(rgb.r, rgb.g, rgb.b);
-
-  // Achromatic colours can now be tinted. When opted out, only their
-  // lightness changes as before.
-  const achromatic = hsl.s < 5;
-  if (achromatic && tint.includeAchromatic === false) {
-    const lForce = tint.lightnessForce / 100;
-    const adjustedL = Math.max(0, Math.min(100, hsl.l + tint.lightness * lForce));
-    return hslToRgb(hsl.h, hsl.s, adjustedL);
-  }
-
-  // Greys have no hue relationship to the group, so they take the target hue
-  // directly. Chromatic members keep their offset from the group's base hue.
-  const hueOffset = achromatic ? 0 : getHueDifference(baseHue, hsl.h);
-  const targetHue = shiftHue(tint.hue, hueOffset);
-
-  // Apply individual force values for H, S, L.
-  const hForce = tint.hueForce / 100;
-  const sForce = tint.saturationForce / 100;
-  const lForce = tint.lightnessForce / 100;
-
-  // Blend hue based on hueForce using the shortest path around the wheel.
-  // A linear blend from 350° to 10° would otherwise travel 340° backwards
-  // instead of 20° forwards.
-  const newHue = hForce >= 1
-    ? targetHue
-    : shiftHue(hsl.h, getHueDifference(hsl.h, targetHue) * hForce);
-
-  const saturationShift = tint.saturation * sForce;
-  const newS = Math.max(0, Math.min(100, hsl.s + saturationShift));
-
-  const lightnessShift = tint.lightness * lForce;
-  const newL = Math.max(0, Math.min(100, hsl.l + lightnessShift));
-
-  return hslToRgb(newHue, newS, newL);
+  // An identity tint means "this group was not retinted". It must be an exact
+  // no-op: rotating a chromatic pixel to the group's average hue turns, e.g.,
+  // a dark blue iris brown when its group's average hue is a meaningless
+  // neutral 303 degrees. Returning the source also keeps every antialias step.
+  if (tint.isIdentity) return rgb;
+  return applyTintToPrepared(prepareTintSource(rgb.r, rgb.g, rgb.b), baseHue, tint);
 };
 
 /**
@@ -202,6 +341,24 @@ export const calculateGroupBaseHue = (members: ColorInstance[]): number => {
 };
 
 /**
+ * A group has a coherent hue when most of its *pixels* (not merely most of its
+ * distinct member colours) are chromatic. A huge neutral surface plus a few
+ * antialiasing specks must stay classified as neutral.
+ */
+export const groupHasCoherentHue = (members: ReadonlyArray<ColorInstance>): boolean => {
+  let chromatic = 0;
+  let total = 0;
+  for (const member of members) {
+    const hsl = hexToHsl(member.hex);
+    if (!hsl) continue;
+    const weight = Math.max(1, member.count);
+    total += weight;
+    if (hsl.s >= 12) chromatic += weight;
+  }
+  return total > 0 && chromatic / total >= 0.5;
+};
+
+/**
  * Grouping distance in a cylindrical HSL space.
  *
  * The old RGB distance treated dark red and dark blue as neighbours because
@@ -213,17 +370,27 @@ export const calculateGroupBaseHue = (members: ColorInstance[]): number => {
  * so it is weighted enough to keep subtle shading in the same group while
  * hue differences of even ~40° at full saturation push colours apart.
  */
-export const getColorDistance = (c1: ColorRGB, c2: ColorRGB): number => {
-  const a = rgbToHsl(c1.r, c1.g, c1.b);
-  const b = rgbToHsl(c2.r, c2.g, c2.b);
+export interface HslColor { h: number; s: number; l: number; }
 
+/** HSL-space grouping distance; precompute HSL to avoid repeated conversion. */
+export const hslDistance = (a: HslColor, b: HslColor): number => {
   const saturationFactor = Math.min(a.s, b.s) / 100;
   const hueDiff = getHueDistance(a.h, b.h) * saturationFactor * 1.2;
-  const lightDiff = Math.abs(a.l - b.l) * 1.5;
+  // Two neutral colours have no hue to distinguish them — they are usually
+  // the same surface's highlight and shadow. Use a lighter lightness weight
+  // so a white cross and its grey folds stay in one recolourable group.
+  const bothNeutral = a.s < 5 && b.s < 5;
+  const lightDiff = Math.abs(a.l - b.l) * (bothNeutral ? 0.8 : 1.5);
   const satDiff = Math.abs(a.s - b.s) * 0.7;
 
   return Math.sqrt(hueDiff * hueDiff + lightDiff * lightDiff + satDiff * satDiff);
 };
+
+export const getColorDistance = (c1: ColorRGB, c2: ColorRGB): number =>
+  hslDistance(
+    rgbToHsl(c1.r, c1.g, c1.b),
+    rgbToHsl(c2.r, c2.g, c2.b)
+  );
 
 /**
  * Map one member of a group from its source colour to the group's target
@@ -322,7 +489,7 @@ export interface ExtractionResult {
   totalSamples: number;
 }
 
-export const extractColorGroups = (imageData: ImageData, distanceThreshold: number = 45): ExtractionResult => {
+const buildFrequencyMap = (imageData: ImageData): { frequencyMap: Record<string, number>; totalSamples: number } => {
   const data = imageData.data;
   const frequencyMap: Record<string, number> = {};
   let totalSamples = 0;
@@ -344,7 +511,127 @@ export const extractColorGroups = (imageData: ImageData, distanceThreshold: numb
     totalSamples++;
   }
 
+  return { frequencyMap, totalSamples };
+};
+
+export const extractColorGroups = (
+  imageData: ImageData,
+  distanceThreshold: number = 45
+): ExtractionResult => {
+  const { frequencyMap, totalSamples } = buildFrequencyMap(imageData);
   return processFrequencyMap(frequencyMap, totalSamples, distanceThreshold);
+};
+
+/**
+ * Pick a grouping distance that does not let one group swallow the image.
+ *
+ * Flat images (a few exact colours) tolerate a high threshold. Detailed
+ * artwork has thousands of antialiased colours; a high threshold merges
+ * unrelated parts into one dominant group. We scan candidate thresholds with
+ * a cheap grouping pass (no O(n²) representative scoring) and choose the
+ * broadest one that keeps group count and the largest group's share sensible.
+ */
+const AUTO_THRESHOLDS = [10, 15, 20, 25, 30, 35, 45, 60];
+
+export const chooseDistanceThreshold = (
+  frequencyMap: Record<string, number>,
+  totalSamples: number
+): number => {
+  if (totalSamples === 0) return 45;
+  const colors: { hex: string; rgb: ColorRGB; count: number; hsl: { h: number; s: number; l: number } }[] =
+    Object.entries(frequencyMap).map(([hex, count]) => {
+      const rgb = hexToRgb(hex)!;
+      return { hex, rgb, count, hsl: rgbToHsl(rgb.r, rgb.g, rgb.b) };
+    });
+  if (colors.length <= 32) return 45;
+  colors.sort((a, b) => b.count - a.count);
+
+  let fallback = AUTO_THRESHOLDS[0];
+  let bestScore = -Infinity;
+  let bestThreshold = fallback;
+
+  for (const threshold of AUTO_THRESHOLDS) {
+    const groups: { count: number; hsl: { h: number; s: number; l: number } }[] = [];
+    for (const color of colors) {
+      let placed = false;
+      for (const group of groups) {
+        if (hslDistance(color.hsl, group.hsl) < threshold) {
+          group.count += color.count;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) groups.push({ count: color.count, hsl: color.hsl });
+    }
+    const topShare = Math.max(...groups.map((group) => group.count)) / totalSamples;
+    // The UI only shows groups above 1% of samples; score that count, not the
+    // long tail of antialiasing specks.
+    const groupCount = groups.filter((group) => group.count > totalSamples * 0.01).length;
+
+    // Prefer 5-12 groups with no group owning more than ~55% of the image.
+    let score = 0;
+    if (topShare > 0.55) score -= (topShare - 0.55) * 200;
+    if (groupCount < 5) score -= (5 - groupCount) * 4;
+    if (groupCount > 12) score -= (groupCount - 12) * 2;
+    // Mild preference for broader thresholds when constraints are comparable.
+    score += threshold / 100;
+    if (score > bestScore) {
+      bestScore = score;
+      bestThreshold = threshold;
+    }
+    if (groupCount >= 5 && groupCount <= 12 && topShare <= 0.55) fallback = threshold;
+  }
+
+  return bestThreshold || fallback;
+};
+
+export const extractColorGroupsAuto = (
+  imageData: ImageData
+): ExtractionResult & { suggestedThreshold: number } => {
+  const { frequencyMap, totalSamples } = buildFrequencyMap(imageData);
+  const suggestedThreshold = chooseDistanceThreshold(frequencyMap, totalSamples);
+  return {
+    ...processFrequencyMap(frequencyMap, totalSamples, suggestedThreshold),
+    suggestedThreshold,
+  };
+};
+
+/**
+ * Score = Sum over members j of (count_j / (1 + distance_ij)), which favours
+ * dense, frequent colours when picking a group representative.
+ *
+ * Small groups use the exact sum. Large groups use the most frequent 64
+ * colours as density anchors: O(64 x members) instead of O(members²), which
+ * matters because a detailed illustration can have tens of thousands of
+ * unique colours in a handful of groups.
+ */
+const DENSITY_ANCHOR_LIMIT = 64;
+
+const scoreMembers = (members: ColorInstance[]): void => {
+  if (members.length <= DENSITY_ANCHOR_LIMIT) {
+    for (const member of members) {
+      let score = 0;
+      for (const other of members) {
+        score += other.count / (1 + getColorDistance(member.rgb, other.rgb));
+      }
+      member.score = score;
+    }
+    return;
+  }
+
+  const anchors = members
+    .slice()
+    .sort((a, b) => b.count - a.count || a.hex.localeCompare(b.hex))
+    .slice(0, DENSITY_ANCHOR_LIMIT);
+
+  for (const member of members) {
+    let score = 0;
+    for (const anchor of anchors) {
+      if (anchor === member) continue;
+      score += anchor.count / (1 + getColorDistance(member.rgb, anchor.rgb));
+    }
+    member.score = score;
+  }
 };
 
 const buildGroups = (
@@ -354,11 +641,23 @@ const buildGroups = (
 ): { groups: ColorGroup[]; allGroups: ColorGroup[]; totalSamples: number } => {
   const sortedColors = [...colors].sort((a, b) => b.count - a.count);
   const groups: ColorGroup[] = [];
+  // Reuse HSL conversions across every group comparison; grouping is
+  // otherwise O(colours × groups) HSL conversions on a detailed image.
+  const hslCache = new Map<ColorInstance, HslColor>();
+  const hslOf = (instance: ColorInstance): HslColor => {
+    let hsl = hslCache.get(instance);
+    if (!hsl) {
+      hsl = rgbToHsl(instance.rgb.r, instance.rgb.g, instance.rgb.b);
+      hslCache.set(instance, hsl);
+    }
+    return hsl;
+  };
 
   for (const item of sortedColors) {
+    const itemHsl = hslOf(item);
     let placed = false;
     for (const group of groups) {
-      if (getColorDistance(item.rgb, group.members[0].rgb) < distanceThreshold) {
+      if (hslDistance(itemHsl, hslOf(group.members[0])) < distanceThreshold) {
         group.members.push(item);
         group.totalCount += item.count;
         placed = true;
@@ -383,19 +682,7 @@ const buildGroups = (
       member.percentage = (member.count / group.totalCount) * 100;
     }
 
-    // Score = Sum over all members j of (member[j].count / (1 + distance_ij)).
-    // This favors dense areas and high frequency.
-    for (let i = 0; i < group.members.length; i++) {
-      let score = 0;
-      const mI = group.members[i];
-      for (let j = 0; j < group.members.length; j++) {
-        const mJ = group.members[j];
-        const dist = getColorDistance(mI.rgb, mJ.rgb);
-        score += mJ.count / (1 + dist);
-      }
-      mI.score = score;
-    }
-
+    scoreMembers(group.members);
     group.members.sort((a, b) => (b.score || 0) - (a.score || 0));
   }
 

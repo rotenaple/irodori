@@ -5,7 +5,7 @@ import type {
   Supergroup,
   TintSettings,
 } from '../types';
-import { applyTintToHex, hexToHsl, hexToRgb, transferColorOffset } from './colorUtils';
+import { applyTintToHex, groupHasCoherentHue, hexToHsl, hexToRgb, transferColorOffset } from './colorUtils';
 
 export const IDENTITY_TINT: TintSettings = {
   hue: 0,
@@ -53,15 +53,21 @@ export function buildEffectiveTints({
     const supergroupTint = supergroups.find(
       (supergroup) => supergroup.tint && supergroup.memberGroupIds.includes(id)
     )?.tint;
+    const group = colorGroups.find((candidate) => candidate.id === id);
+    const representativeHex = group?.representativeHex ?? baseHex;
+    // Pixel-weighted so a huge neutral fill with a few chromatic specks stays
+    // neutral (distinct-member counting misclassified those groups).
+    const groupHasHue = group ? groupHasCoherentHue(group.members) : false;
     const explicit = tintOverrides[id] ?? supergroupTint;
     if (explicit) {
-      result[id] = explicit;
+      // Always carry the current representative so achromatic groups can be
+      // tinted without a user-facing toggle.
+      result[id] = { ...explicit, representativeHex, groupHasHue };
       continue;
     }
 
-    const group = colorGroups.find((candidate) => candidate.id === id);
-    const baseHue = group?.baseHue ?? hexToHsl(baseHex)?.h ?? 0;
-    result[id] = { ...IDENTITY_TINT, hue: baseHue };
+    const baseHue = groupHasHue ? (group?.baseHue ?? hexToHsl(baseHex)?.h ?? 0) : 0;
+    result[id] = { ...IDENTITY_TINT, hue: baseHue, representativeHex, isIdentity: true, groupHasHue };
   }
 
   return result;

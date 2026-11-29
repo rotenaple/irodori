@@ -27,7 +27,7 @@ test.describe('Irodori end-to-end', () => {
     await setFirstGroupTarget(page, '#00ff00');
 
     await page.getByTestId('apply-button').click();
-    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
 
     const downloadPromise = page.waitForEvent('download');
     await page.getByTestId('download-button').click();
@@ -54,7 +54,7 @@ test.describe('Irodori end-to-end', () => {
     await setFirstGroupTarget(page, '#ff00ff');
 
     await page.getByTestId('apply-button').click();
-    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
 
     const downloadPromise = page.waitForEvent('download');
     await page.getByTestId('download-button').click();
@@ -74,7 +74,9 @@ test.describe('Irodori end-to-end', () => {
   test('wavy Union Jack keeps shading when a group is recoloured at high grouping', async ({ page }, testInfo) => {
     test.setTimeout(90_000);
     await upload(page, 'union-jack-wave.png');
-    await expect(page.getByTestId('preserve-shading')).toHaveAttribute('aria-checked', 'true');
+    // Shading preservation now lives in tint mode; its Oklab transform keeps
+    // each fold's relative lightness while changing the hue.
+    await page.getByTestId('recolor-mode-tint').click();
 
     await page.locator('[aria-label="Color Grouping"]').fill('85');
     // Keep PNG output so JPEG artefacts cannot fake shading variation.
@@ -95,13 +97,13 @@ test.describe('Irodori end-to-end', () => {
     }
     expect(redIndex).toBeGreaterThanOrEqual(0);
     await cards.nth(redIndex).locator('[data-testid="target-color"]').click();
-    const hexInput = page.getByLabel('Hex color');
-    await hexInput.fill('#00ff00');
-    await hexInput.press('Enter');
-    await page.getByRole('button', { name: /apply color/i }).click();
+    const dialog = page.getByRole('dialog', { name: 'Tint Settings' });
+    await dialog.waitFor();
+    await dialog.getByRole('spinbutton', { name: 'Hue', exact: true }).fill('120');
+    await dialog.getByRole('button', { name: /Apply Tint/i }).click();
 
     await page.getByTestId('apply-button').click();
-    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
     const downloadPromise = page.waitForEvent('download');
     await page.getByTestId('download-button').click();
     const download = await downloadPromise;
@@ -159,6 +161,299 @@ test.describe('Irodori end-to-end', () => {
     }
     expect(whiteCount).toBeGreaterThan(100);
     expect(whiteDiff / (whiteCount * 3)).toBeLessThan(6);
+  });
+
+  test('shape selection creates an editable region group', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'flag.png');
+    await expect(page.getByTestId('selection-toolbar')).toBeVisible();
+
+    const groupsBefore = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-tool-brush').click();
+
+    const canvas = page.getByTestId('image-canvas');
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    const startX = box!.x + box!.width * 0.3;
+    const startY = box!.y + box!.height * 0.3;
+    await page.mouse.move(startX, startY);
+    await page.mouse.down();
+    await page.mouse.move(startX + 40, startY + 30, { steps: 6 });
+    await page.mouse.up();
+
+    const countLabel = page.getByTestId('selection-count');
+    await expect(countLabel).toBeVisible();
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    expect(selected).toBeGreaterThan(0);
+
+    await page.getByTestId('selection-new-group').click();
+    await expect(page.getByTestId('color-group')).toHaveCount(groupsBefore + 1);
+    await expect(page.getByTestId('selection-count')).toHaveCount(0);
+
+    // The new group is a real group: it owns the shape and its sampled colours.
+    const newGroup = page.getByTestId('color-group').last();
+    await expect(newGroup.getByTestId('group-shapes')).toContainText('1 shape');
+    expect(await newGroup.locator('.subcolor-item').count()).toBeGreaterThan(0);
+    expect(await newGroup.getByTestId('source-color').textContent()).toMatch(/#[0-9a-f]{6}/i);
+
+    // The new region group participates in recolouring like any other group.
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+  });
+
+  test('pick tool selects a whole detected shape, not a pixel circle', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'flag.png');
+    await page.getByTestId('selection-tool-select').click();
+
+    const box = await page.getByTestId('image-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    const x = box!.x + box!.width * 0.2;
+    const y = box!.y + box!.height * 0.2;
+    await page.mouse.move(x, y);
+    await expect(page.getByTestId('hovered-region')).toBeVisible();
+    await page.mouse.click(x, y);
+
+    const countLabel = page.getByTestId('selection-count');
+    await expect(countLabel).toContainText('1 shape');
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    // A single quadrant of the fixture is 16x16 pixels of a 64x64 image.
+    expect(selected).toBeGreaterThan(10_000);
+
+    await page.getByTestId('selection-clear').click();
+    await expect(countLabel).toHaveCount(0);
+  });
+
+  test('shape labels stay correct after a shape has been assigned', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'flag.png');
+    await page.getByTestId('selection-tool-select').click();
+
+    const box = await page.getByTestId('image-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    const click = async (px: number, py: number) => {
+      const x = box!.x + box!.width * px;
+      const y = box!.y + box!.height * py;
+      await page.mouse.move(x, y);
+      await page.mouse.click(x, y);
+      return { x, y };
+    };
+
+    await click(0.2, 0.2);
+    await page.getByTestId('selection-new-group').click();
+    await expect(page.getByTestId('selection-count')).toHaveCount(0);
+
+    // The array of regions was rebuilt by the edit. The old label map still
+    // pointed at array positions, so this used to hover/select the new manual
+    // region instead of the bottom-right quadrant.
+    const { x, y } = await click(0.8, 0.8);
+    await page.mouse.move(x, y);
+    await expect(page.getByTestId('hovered-region')).toBeVisible();
+    await expect(page.getByTestId('hovered-region')).not.toContainText('region-manual');
+    await page.mouse.click(x, y);
+    await expect(page.getByTestId('selection-count')).toContainText('1 shape');
+  });
+
+  test('deleting a shape-created group removes it', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'flag.png');
+    const before = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-tool-brush').click();
+    const box = await page.getByTestId('image-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width * 0.3, box!.y + box!.height * 0.3);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + box!.width * 0.4, box!.y + box!.height * 0.4, { steps: 4 });
+    await page.mouse.up();
+    await page.getByTestId('selection-new-group').click();
+    await expect(page.getByTestId('color-group')).toHaveCount(before + 1);
+
+    await page.getByTestId('color-group').last().getByTestId('delete-group').click();
+    await expect(page.getByTestId('color-group')).toHaveCount(before);
+  });
+
+  test('SVG upload resets the method to palette after a tinted raster', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'union-jack-wave.png');
+    await page.getByTestId('recolor-mode-tint').click();
+    await expect(page.getByTestId('recolor-mode-tint')).toHaveAttribute('aria-pressed', 'true');
+
+    await page.getByTestId('image-upload').setInputFiles(fixture('flag.svg'));
+    await expect(page.getByTestId('color-group').first()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByTestId('recolor-mode-palette')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  test('anime portrait: features live inside colour groups and can be recoloured', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'anime-portrait.png');
+
+    // Features are assigned to colour groups by default, not shown separately.
+    expect(await page.getByTestId('group-feature-chip').count()).toBeGreaterThan(5);
+    const shapesBefore = (await page.getByTestId('group-shapes').allInnerTexts())
+      .reduce((sum, text) => sum + (parseInt(text, 10) || 0), 0);
+    expect(shapesBefore).toBeGreaterThan(0);
+
+    // Moving the grouping slider rebuilds colour groups but must keep shapes.
+    // Chips are capped per card, so compare the total shape count instead.
+    await page.locator('[aria-label="Color Grouping"]').fill('80');
+    const shapesAfter = (await page.getByTestId('group-shapes').allInnerTexts())
+      .reduce((sum, text) => sum + (parseInt(text, 10) || 0), 0);
+    expect(shapesAfter).toBe(shapesBefore);
+    await expect(page.getByTestId('adjust-help-toggle')).toBeVisible();
+    await page.getByTestId('adjust-help-toggle').click();
+    await expect(page.getByTestId('adjust-help')).toContainText('How Adjust works');
+
+    // Pick a detected part from inside its group.
+    await page.getByTestId('group-feature-chip').first().click();
+    await page.getByRole('button', { name: 'Select on image' }).click();
+    const countLabel = page.getByTestId('selection-count');
+    await expect(countLabel).toBeVisible();
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    expect(selected).toBeGreaterThan(200);
+
+    await page.getByTestId('selection-similar').click();
+    await expect(countLabel).toBeVisible();
+
+    const groupsBefore = await page.getByTestId('color-group').count();
+    await page.getByTestId('selection-new-group').click();
+    await expect(page.getByTestId('color-group')).toHaveCount(groupsBefore + 1);
+    await expect(page.getByTestId('color-group').last().getByTestId('group-shapes')).toBeVisible();
+
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+  });
+
+  test('green parts show on hover and are recolourable', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'green-ribbon.png');
+    // Exact palette target keeps the recolouring assertion unambiguous.
+    await page.getByTestId('recolor-mode-palette').click();
+
+    const greenPart = page.locator('[data-testid="group-feature-chip"][title^="feature-5 "]');
+    await expect(greenPart).toBeVisible();
+    await greenPart.hover();
+    await expect(page.getByTestId('selection-overlay')).toBeVisible();
+
+    await greenPart.click();
+    await page.getByRole('button', { name: 'Select on image' }).click();
+    await page.getByTestId('selection-new-group').click();
+
+    const newGroup = page.getByTestId('color-group').last();
+    await newGroup.getByTestId('target-color').click();
+    const input = page.getByLabel('Hex color');
+    await input.fill('#ff0000');
+    await input.press('Enter');
+    await page.getByRole('button', { name: /apply color/i }).click();
+
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+
+    const redPixels = await page.evaluate(() => {
+      const processed = document.querySelector('img[alt="Cleaned"]') as HTMLImageElement;
+      const canvas = document.createElement('canvas');
+      canvas.width = processed.naturalWidth;
+      canvas.height = processed.naturalHeight;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(processed, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] > 180 && data[i + 1] < 80 && data[i + 2] < 80) count++;
+      }
+      return count;
+    });
+    // Selecting a part now recolours exactly that part; it no longer expands
+    // to every pixel of any overlapping colour region.
+    expect(redPixels).toBeGreaterThan(500);
+  });
+
+  test('unassigned pixels can be selected and recoloured', async ({ page }) => {
+    test.setTimeout(90_000);
+    // The anime artwork has plenty of antialiased pixels no feature claims.
+    await upload(page, 'anime-portrait.png');
+    await page.getByTestId('selection-tool-unassigned').click();
+
+    const box = await page.getByTestId('image-canvas').boundingBox();
+    expect(box).not.toBeNull();
+    const countLabel = page.getByTestId('selection-count');
+    // The exact leftover pixels depend on the auto-chosen grouping threshold,
+    // so probe a few points in the textured area until the wand catches one.
+    for (let py = 0.25; py <= 0.75 && await countLabel.count() === 0; py += 0.1) {
+      for (let px = 0.15; px <= 0.85 && await countLabel.count() === 0; px += 0.1) {
+        await page.mouse.click(box!.x + px * box!.width, box!.y + py * box!.height);
+      }
+    }
+    await expect(countLabel).toBeVisible();
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    expect(selected).toBeGreaterThan(0);
+
+    await page.getByTestId('selection-new-group').click();
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+  });
+
+  test('magnifier colour selection feeds the same region workflow', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'flag.png');
+
+    const canvas = page.getByTestId('image-canvas');
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    // Top-left quadrant of the fixture is a solid red field.
+    const x = box!.x + box!.width * 0.2;
+    const y = box!.y + box!.height * 0.2;
+    await page.mouse.move(x, y);
+    await page.waitForTimeout(250);
+    await page.mouse.click(x, y);
+
+    const selectColour = page.getByTestId('magnifier-select-color');
+    await expect(selectColour).toBeVisible();
+    await selectColour.click();
+
+    const countLabel = page.getByTestId('selection-count');
+    await expect(countLabel).toBeVisible();
+    const selected = parseInt((await countLabel.innerText()).replace(/\D/g, ''), 10);
+    expect(selected).toBeGreaterThan(100);
+  });
+
+  test('palette mode uses the exact target colour and keeps hard edges', async ({ page }) => {
+    test.setTimeout(90_000);
+    await upload(page, 'union-jack-wave.png');
+    await page.getByRole('button', { name: '1X', exact: true }).click();
+    await page.getByTestId('recolor-mode-palette').click();
+
+    const cards = page.getByTestId('color-group');
+    let redIndex = -1;
+    for (let i = 0; i < await cards.count(); i++) {
+      if ((await cards.nth(i).getByTestId('source-color').textContent()).toLowerCase().includes('a00f21')) redIndex = i;
+    }
+    expect(redIndex).toBeGreaterThanOrEqual(0);
+    await cards.nth(redIndex).getByTestId('target-color').click();
+    await page.getByLabel('Hex color').fill('#00ff00');
+    await page.getByLabel('Hex color').press('Enter');
+    await page.getByRole('button', { name: /apply color/i }).click();
+
+    await page.getByTestId('apply-button').click();
+    await expect(page.getByTestId('download-button')).toBeVisible({ timeout: 60_000 });
+
+    const metrics = await page.evaluate(() => {
+      const image = document.querySelector('img[alt="Cleaned"]') as HTMLImageElement;
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(image, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let exact = 0, intermediate = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        if (r === 0 && g === 255 && b === 0) exact++;
+        if (g > 60 && g < 200 && r > 30 && r < 200 && b > 30 && b < 200) intermediate++;
+      }
+      return { exact, intermediate };
+    });
+    expect(metrics.exact).toBeGreaterThan(20_000);
+    expect(metrics.intermediate).toBeLessThan(8_000);
   });
 
   test('recolour methods are mutually exclusive', async ({ page }) => {

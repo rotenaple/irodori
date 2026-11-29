@@ -60,6 +60,7 @@ export const SectionHeader: React.FC<SectionHeaderProps> = ({
 export interface SliderControlProps {
   label: string;
   value: number;
+  min?: number;
   max: number;
   step: number;
   onChange: (val: number) => void;
@@ -71,7 +72,7 @@ export interface SliderControlProps {
 }
 
 export const SliderControl: React.FC<SliderControlProps> = ({
-  label, value, max, step, onChange, description, isInfoOpen, onInfoToggle, unit
+  label, value, min = 0, max, step, onChange, description, isInfoOpen, onInfoToggle, unit
 }) => {
   const displayUnit = unit !== undefined ? unit : (max > 10 ? '%' : 'px');
 
@@ -95,7 +96,7 @@ export const SliderControl: React.FC<SliderControlProps> = ({
       <ExpandableInfoBox isOpen={isInfoOpen}>{description}</ExpandableInfoBox>
       <input
         type="range"
-        min="0"
+        min={min}
         max={max}
         step={step}
         value={value}

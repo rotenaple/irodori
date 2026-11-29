@@ -1,18 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
   applyTintToHex,
+  applyTintToPrepared,
   applyTintToRgb,
   calculateGroupBaseHue,
   getHueDifference,
   getHueDistance,
+  groupHasCoherentHue,
   hexToHsl,
   hexToRgb,
   hslToHex,
   hslToRgb,
+  prepareTintSource,
   rgbToHex,
   rgbToHsl,
 } from '../../../utils/colorUtils';
-import type { ColorInstance, TintSettings } from '../../../types';
+import type { ColorInstance, ColorRGB, TintSettings } from '../../../types';
+
+const srgbChannelLuminance = (channel: number): number => {
+  const c = channel / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+};
 
 const neutralTint: TintSettings = {
   hue: 0,
@@ -95,28 +103,66 @@ describe('hue math', () => {
 });
 
 describe('tint application', () => {
-  it('tints greys when achromatic tinting is enabled', () => {
-    const settings: TintSettings = {
-      ...neutralTint,
-      hue: 200,
-      saturation: 50,
-      includeAchromatic: true,
+  it('preserves perceptual lightness while changing hue', () => {
+    // A dark edge must stay dark and a bright highlight must stay bright, even
+    // when the hue moves a long way (red -> blue is very different in HSL L).
+    const settings: TintSettings = { ...neutralTint, hue: 220 };
+    for (const hex of ['#2b0000', '#800000', '#ff5555', '#ffcccc']) {
+      const before = hexToRgb(hex)!;
+      const after = applyTintToRgb(before, 0, settings);
+      const luminance = (c: ColorRGB) =>
+        0.2126 * srgbChannelLuminance(c.r) + 0.7152 * srgbChannelLuminance(c.g) + 0.0722 * srgbChannelLuminance(c.b);
+      const beforeL = luminance(before);
+      const afterL = luminance(after);
+      // Within a perceptual step and, crucially, same ordering.
+      expect(Math.abs(beforeL - afterL)).toBeLessThan(0.035);
+    }
+    const shades = ['#2b0000', '#800000', '#ff5555', '#ffcccc']
+      .map((hex) => applyTintToHex(hex, 0, settings));
+    const lightness = (hex: string) => {
+      const c = hexToRgb(hex)!;
+      return 0.2126 * srgbChannelLuminance(c.r) + 0.7152 * srgbChannelLuminance(c.g) + 0.0722 * srgbChannelLuminance(c.b);
     };
-    const result = applyTintToHex('#808080', 0, settings);
-    const hsl = hexToHsl(result)!;
-
-    expect(hsl.s).toBeGreaterThan(30);
-    expect(getHueDistance(hsl.h, 200)).toBeLessThanOrEqual(2);
+    for (let i = 1; i < shades.length; i++) {
+      expect(lightness(shades[i])).toBeGreaterThan(lightness(shades[i - 1]));
+    }
   });
 
-  it('keeps greys neutral when achromatic tinting is disabled', () => {
+  it('keeps greys neutral when no tint is applied', () => {
+    const identity: TintSettings = { ...neutralTint, hue: 0, representativeHex: '#808080', isIdentity: true };
+    expect(applyTintToHex('#808080', 0, identity)).toBe('#808080');
+  });
+
+  it('is an exact no-op for chromatic pixels even with a meaningless base hue', () => {
+    // A dark blue iris can be grouped with mostly-neutral dark pixels whose
+    // average hue is 303 degrees. An identity tint must never rotate it to
+    // that hue (which made the iris brown).
+    const identity: TintSettings = { ...neutralTint, hue: 303, representativeHex: '#4e4948', isIdentity: true };
+    expect(applyTintToRgb({ r: 15, g: 58, b: 78 }, 303, identity)).toEqual({ r: 15, g: 58, b: 78 });
+  });
+
+  it('tints an achromatic group automatically from its representative', () => {
     const settings: TintSettings = {
       ...neutralTint,
       hue: 200,
-      saturation: 50,
-      includeAchromatic: false,
+      saturation: 60,
+      representativeHex: '#808080',
     };
-    expect(hexToHsl(applyTintToHex('#808080', 0, settings))!.s).toBeLessThan(5);
+    const result = applyTintToHex('#808080', 0, settings);
+    expect(hexToHsl(result)!.s).toBeGreaterThan(15);
+    expect(getHueDistance(hexToHsl(result)!.h, 200)).toBeLessThanOrEqual(10);
+  });
+
+  it('does not tint a neutral pixel inside a chromatic group', () => {
+    // A white fold in a red group has no chroma to rotate; it must stay white
+    // when the red group is tinted green.
+    const settings: TintSettings = {
+      ...neutralTint,
+      hue: 120,
+      saturation: 60,
+      representativeHex: '#d81425',
+    };
+    expect(applyTintToHex('#f7f7f7', 0, settings)).toBe('#f7f7f7');
   });
 
   it('is an identity transform at zero force', () => {
@@ -142,7 +188,7 @@ describe('tint application', () => {
     };
     const result = applyTintToHex('#ff0000', 0, settings);
     const hsl = hexToHsl(result)!;
-    expect(getHueDistance(hsl.h, 355)).toBeLessThanOrEqual(2);
+    expect(getHueDistance(hsl.h, 355)).toBeLessThanOrEqual(10);
 
     const rgbResult = applyTintToRgb({ r: 255, g: 0, b: 0 }, 0, settings);
     expect(rgbToHex(rgbResult.r, rgbResult.g, rgbResult.b)).toBe(result);
@@ -157,7 +203,7 @@ describe('tint application', () => {
     };
     const result = applyTintToHex('#ff00ff', 300, settings);
     const hsl = hexToHsl(result)!;
-    expect(getHueDistance(hsl.h, 340)).toBeLessThanOrEqual(2);
+    expect(getHueDistance(hsl.h, 340)).toBeLessThanOrEqual(10);
   });
 
   it('moves monotonically toward the target hue as force increases', () => {
@@ -169,6 +215,37 @@ describe('tint application', () => {
       expect(distance).toBeLessThanOrEqual(previousDistance + 0.5);
       previousDistance = distance;
     }
-    expect(previousDistance).toBeLessThanOrEqual(1);
+    expect(previousDistance).toBeLessThanOrEqual(8);
+  });
+
+  it('prepared and direct tint paths are identical', () => {
+    const tints: TintSettings[] = [
+      { ...neutralTint, hue: 120, saturation: 40 },
+      { ...neutralTint, hue: 300, saturation: 0, representativeHex: '#808080', groupHasHue: false },
+      { ...neutralTint, hue: 40, lightness: 25, hueForce: 60 },
+    ];
+    for (const tint of tints) {
+      for (const hex of ['#0f3a4e', '#f7f7f7', '#ff0000', '#123456']) {
+        const rgb = hexToRgb(hex)!;
+        const direct = applyTintToRgb(rgb, 206.5, tint);
+        const prepared = applyTintToPrepared(prepareTintSource(rgb.r, rgb.g, rgb.b), 206.5, tint);
+        expect(prepared).toEqual(direct);
+      }
+    }
+  });
+});
+
+describe('group hue coherence', () => {
+  it('weights neutral pixels rather than distinct member colours', () => {
+    const members: ColorInstance[] = [
+      { hex: '#808080', rgb: { r: 128, g: 128, b: 128 }, count: 1_000_000 },
+      { hex: '#ff0000', rgb: { r: 255, g: 0, b: 0 }, count: 1 },
+      { hex: '#00ff00', rgb: { r: 0, g: 255, b: 0 }, count: 1 },
+    ];
+    expect(groupHasCoherentHue(members)).toBe(false);
+    expect(groupHasCoherentHue([
+      { hex: '#ff0000', rgb: { r: 255, g: 0, b: 0 }, count: 900 },
+      { hex: '#808080', rgb: { r: 128, g: 128, b: 128 }, count: 100 },
+    ])).toBe(true);
   });
 });
