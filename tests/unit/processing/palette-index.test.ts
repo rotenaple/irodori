@@ -81,9 +81,70 @@ describe('palette index', () => {
     expect([0, 1]).toContain(nearestPaletteInGroup(index, 0, 0, 0, 255)); // stays in group
   });
 
+  it('stays exact for a large group without scanning every member per pixel', () => {
+    let seed = 99991;
+    const next = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
+    const bigPalette: PaletteColor[] = Array.from({ length: 300 }, () => {
+      const r = Math.floor(next() * 256);
+      const g = Math.floor(next() * 256);
+      const b = Math.floor(next() * 256);
+      const hex = `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+      return { r, g, b, hex, id: 'big' };
+    });
+    const bigGroup: ColorGroup = {
+      id: 'big',
+      members: bigPalette.map((color) => ({ hex: color.hex, rgb: { r: color.r, g: color.g, b: color.b }, count: 1 })),
+      totalCount: bigPalette.length,
+      representativeHex: bigPalette[0].hex,
+    };
+    const index = buildPaletteIndex(bigPalette, [bigGroup]);
+
+    for (let i = 0; i < 400; i++) {
+      const r = Math.floor(next() * 256);
+      const g = Math.floor(next() * 256);
+      const b = Math.floor(next() * 256);
+      let expected = 0;
+      let bestDistance = Infinity;
+      for (let j = 0; j < bigPalette.length; j++) {
+        const dr = r - bigPalette[j].r;
+        const dg = g - bigPalette[j].g;
+        const db = b - bigPalette[j].b;
+        const distance = (dr * dr * 306 + dg * dg * 601 + db * db * 117) >> 10;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          expected = j;
+        }
+      }
+      expect(nearestPaletteInGroup(index, 0, r, g, b)).toBe(expected);
+    }
+  });
+
   it('handles standalone palette keys outside groups', () => {
     const index = buildPaletteIndex(palette, groups);
     expect(nearestPaletteInGroup(index, groups.length + 2, 10, 10, 250)).toBe(2);
+  });
+
+  it('does not overflow past the 16-bit index range', () => {
+    const count = 34_000;
+    const manyPalette: PaletteColor[] = [];
+    const manyGroups: ColorGroup[] = [];
+    for (let i = 0; i < count; i++) {
+      const r = i & 255, g = (i >> 8) & 255, b = (i * 7) & 255;
+      const hex = `#${[r, g, b].map((value) => value.toString(16).padStart(2, '0')).join('')}`;
+      manyPalette.push({ r, g, b, hex, id: `g${i}` });
+      manyGroups.push({
+        id: `g${i}`,
+        members: [{ hex, rgb: { r, g, b }, count: 1 }],
+        totalCount: 1,
+        representativeHex: hex,
+      });
+    }
+
+    const index = buildPaletteIndex(manyPalette, manyGroups);
+    expect(index.groupCount).toBe(count);
+    expect(index.paletteToGroupKey[33_999]).toBe(33_999);
+    expect(index.paletteToGroup[33_999]).toBe(33_999);
+    expect(nearestPaletteInGroup(index, 33_999, 0, 0, 0)).toBe(33_999);
   });
 
   it('handles groups with no palette entries without throwing', () => {

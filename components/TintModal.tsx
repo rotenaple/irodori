@@ -8,15 +8,23 @@ interface TintModalProps {
   baseHue: number;
   currentSettings: TintSettings | undefined;
   colorMembers: ColorInstance[];
+  /** Group representative hex, needed to tint achromatic groups. */
+  representativeHex?: string;
+  /** Group hue coherence; suppresses meaningless per-member hue offsets. */
+  groupHasHue?: boolean;
   /** Optional per-member base hue, used for supergroup previews. */
   memberBaseHues?: Record<string, number>;
+  /** Optional per-swatch group representative for supergroup previews. */
+  memberRepresentatives?: Record<string, string>;
+  /** Optional per-swatch hue coherence for supergroup previews. */
+  memberGroupHasHue?: Record<string, boolean>;
   showPreviews?: boolean;
   onChange: (settings: TintSettings | null) => void;
   onClose: () => void;
 }
 
 export const TintModal: React.FC<TintModalProps> = ({
-  groupId: _groupId, baseHue, currentSettings, colorMembers, memberBaseHues, showPreviews = true, onChange, onClose
+  groupId: _groupId, baseHue, currentSettings, colorMembers, representativeHex, groupHasHue, memberBaseHues, memberRepresentatives, memberGroupHasHue, showPreviews = true, onChange, onClose
 }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -30,7 +38,6 @@ export const TintModal: React.FC<TintModalProps> = ({
   const [hueForce, setHueForce] = useState(currentSettings?.hueForce ?? 100);
   const [saturationForce, setSaturationForce] = useState(currentSettings?.saturationForce ?? 100);
   const [lightnessForce, setLightnessForce] = useState(currentSettings?.lightnessForce ?? 100);
-  const [includeAchromatic, setIncludeAchromatic] = useState(currentSettings?.includeAchromatic ?? true);
 
   // Draw hue spectrum canvas (1D rainbow)
   useEffect(() => {
@@ -69,20 +76,29 @@ export const TintModal: React.FC<TintModalProps> = ({
     hueForce,
     saturationForce,
     lightnessForce,
-    includeAchromatic,
+    representativeHex,
+    groupHasHue,
   };
 
   // Preview and output must use the exact same transform. The previous
   // local implementation used different saturation/lightness scaling and
   // ignored the group's base hue, so the preview did not match the result.
   const applyTintToColor = (hex: string): string =>
-    applyTintToHex(hex, memberBaseHues?.[hex.toLowerCase()] ?? baseHue, currentTint);
+    applyTintToHex(hex, memberBaseHues?.[hex.toLowerCase()] ?? baseHue, {
+      ...currentTint,
+      // Each preview swatch belongs to a group whose own canonical colour is
+      // the representative; using a single group's hex would misjudge whether
+      // other groups are achromatic.
+      representativeHex: memberRepresentatives?.[hex.toLowerCase()]
+        ?? (memberBaseHues ? hex : representativeHex),
+      groupHasHue: memberGroupHasHue?.[hex.toLowerCase()] ?? groupHasHue,
+    });
 
   const originalHex = hslToHex(baseHue, 70, 50);
   const previewHex = applyTintToColor(originalHex);
 
   const handleApply = () => {
-    onChange({ hue, saturation, lightness, hueForce, saturationForce, lightnessForce, includeAchromatic });
+    onChange({ hue, saturation, lightness, hueForce, saturationForce, lightnessForce });
     onClose();
   };
 
@@ -268,20 +284,6 @@ export const TintModal: React.FC<TintModalProps> = ({
               </div>
             </div>
           </div>
-
-          <label className="flex items-center gap-2 text-2xs text-slate-600 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={includeAchromatic}
-              onChange={(event) => setIncludeAchromatic(event.target.checked)}
-              className="w-3.5 h-3.5"
-              aria-label="Tint greys and white"
-            />
-            <span className="font-bold uppercase tracking-wide">Tint greys &amp; white</span>
-            <span className="text-slate-400 normal-case tracking-normal">
-              — apply hue and saturation to neutral areas too
-            </span>
-          </label>
         </div>
       </div>
 

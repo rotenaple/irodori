@@ -6,6 +6,14 @@ export interface ImageAnalysisResult extends ExtractionResult {
   hasTransparency: boolean;
 }
 
+export function detectTransparency(imageData: ImageData): boolean {
+  const data = imageData.data;
+  for (let i = 3; i < data.length; i += 4) {
+    if (data[i] < 255) return true;
+  }
+  return false;
+}
+
 /**
  * Analyze a decoded image once: extract/group colors and detect transparency.
  *
@@ -18,19 +26,10 @@ export function analyzeImageData(
   imageData: ImageData,
   distanceThreshold: number
 ): ImageAnalysisResult {
-  const data = imageData.data;
-  let hasTransparency = false;
-  for (let i = 3; i < data.length; i += 4) {
-    if (data[i] < 255) {
-      hasTransparency = true;
-      break;
-    }
-  }
-
   return {
     ...extractColorGroups(imageData, distanceThreshold),
     width: imageData.width,
     height: imageData.height,
-    hasTransparency,
+    hasTransparency: detectTransparency(imageData),
   };
 }

@@ -1,8 +1,10 @@
-import { ColorRGB, WorkerMessage, TintSettings } from './types';
+import { ColorRGB, WorkerMessage, TintSettings, PixelRegion } from './types';
 import {
     hexToRgb,
     applyMedianFilter,
-    applyTintToRgb
+    applyTintToPrepared,
+    prepareTintSource,
+    type TintSource
 } from './utils/colorUtils';
 import { buildPaletteIndex, nearestPaletteInGroup, packRgb } from './utils/processing/paletteIndex';
 import { majorityDownsample } from './utils/processing/pixelArt';
@@ -11,20 +13,24 @@ import { perceptualDistSq } from './utils/processing/distance';
 import { buildNearestColorLut, lookupNearestColor } from './utils/processing/nearestColorLut';
 import { computeOutputDimensions, computeWorkingDimensions } from './utils/processing/downscale';
 import { compressCanvas } from './utils/processing/compress';
+import { rasterizeRegions } from './utils/processing/regions';
+import { gaussianSpatialWeight } from './utils/processing/spatialWeights';
+import { identityCanBleed, isLightNeutralIdentity } from './utils/processing/tintBlend';
 
 const rgbToInt = packRgb;
 
 const getDistSq = perceptualDistSq;
 
 function tintRgb(r: number, g: number, b: number, baseHue: number, tint: TintSettings): ColorRGB {
-    return applyTintToRgb({ r, g, b }, baseHue, tint);
+    if (tint.isIdentity) return { r, g, b };
+    return applyTintToPrepared(prepareTintSource(r, g, b), baseHue, tint);
 }
 
 self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
     if (e.data.type !== 'process') return;
     const totalStart = performance.now();
     const { jobId, imageBitmap, parameters } = e.data;
-    const { upscaleFactor, denoiseRadius, edgeProtection, vertexInertia, disablePostProcessing, disableRecoloring, disableScaling, palette, smoothingLevels, alphaSmoothness, preserveTransparency, hasTransparency, recolorMode, tintOverrides, pixelArtConfig } = parameters;
+    const { upscaleFactor, denoiseRadius, edgeProtection, vertexInertia, disablePostProcessing, disableRecoloring, disableScaling, palette, smoothingLevels, alphaSmoothness, preserveTransparency, hasTransparency, recolorMode, tintOverrides, pixelArtConfig, regions, sourceWidth: regionSourceWidth, sourceHeight: regionSourceHeight } = parameters;
     const postProgress = (progress: number) => {
         self.postMessage({ type: 'progress', jobId, progress: Math.max(0, Math.min(1, progress)) });
     };
@@ -217,7 +223,50 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
         // --- PHASE 1: COLOR SOLVE (Unique Cache) ---
         const p1Start = performance.now();
         const nativePixelData = wCtx!.getImageData(0, 0, nativeWidth, nativeHeight).data;
-        let lowResIdxMap: Int16Array<ArrayBufferLike> = new Int16Array(nativeWidth * nativeHeight);
+        let lowResIdxMap: Int32Array<ArrayBufferLike> = new Int32Array(nativeWidth * nativeHeight);
+
+        // Detect thin dark outlines (1-2px strokes) so they are never treated
+        // as edge pixels to be reassigned/tinted. A pixel is a line when it is
+        // clearly darker than at least two of its four neighbours — a filled
+        // dark region has dark neighbours and is therefore recoloured normally.
+        const lineMask = new Uint8Array(nativeWidth * nativeHeight);
+        const lineNeighbourOffsets = new Int32Array(4);
+        for (let y = 1; y < nativeHeight - 1; y++) {
+            for (let x = 1; x < nativeWidth - 1; x++) {
+                const i = y * nativeWidth + x;
+                const o = i << 2;
+                if (nativePixelData[o + 3] < 8) continue;
+                const r0 = nativePixelData[o], g0 = nativePixelData[o + 1], b0 = nativePixelData[o + 2];
+                const lum = (r0 * 306 + g0 * 601 + b0 * 117) >> 10;
+                // Real outlines are neutral grey/black. Antialiased fringes
+                // between two colours (e.g. red→white) are chromatic and must
+                // NOT be preserved, or the old colour leaks around new edges.
+                const chroma = Math.max(r0, g0, b0) - Math.min(r0, g0, b0);
+                if (chroma > 30) continue;
+                let lighter = 0;
+                let chromaticNeighbour = false;
+                lineNeighbourOffsets[0] = o - 4;
+                lineNeighbourOffsets[1] = o + 4;
+                lineNeighbourOffsets[2] = o - (nativeWidth << 2);
+                lineNeighbourOffsets[3] = o + (nativeWidth << 2);
+                for (let k = 0; k < 4; k++) {
+                    const n = lineNeighbourOffsets[k];
+                    const nLum = (nativePixelData[n] * 306 + nativePixelData[n + 1] * 601 + nativePixelData[n + 2] * 117) >> 10;
+                    if (nLum > lum + 22) lighter++;
+                    const nChroma = Math.max(nativePixelData[n], nativePixelData[n + 1], nativePixelData[n + 2])
+                        - Math.min(nativePixelData[n], nativePixelData[n + 1], nativePixelData[n + 2]);
+                    if (nChroma > 45) chromaticNeighbour = true;
+                }
+                // Preserve true ink strokes, not shading folds: an outline is
+                // the darkest local pixel (3+ lighter neighbours, or 2 with a
+                // saturated neighbour), while a fold inside a flat area is a
+                // gentle mid-tone transition with only 2 neutral neighbours.
+                // Only genuinely dark strokes are ink. Light/mid pixels next
+                // to saturated regions are antialiasing of the boundary and
+                // must take the new colour with the surface they border.
+                if (lum < 140 && (lighter >= 3 || (lighter >= 2 && chromaticNeighbour))) lineMask[i] = 1;
+            }
+        }
         const paletteSize = palette.length;
 
         const paletteIndex = buildPaletteIndex(palette, parameters.colorGroups ?? []);
@@ -229,6 +278,14 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
         const colorG = paletteIndex.colorG;
         const colorB = paletteIndex.colorB;
         const groupById = new Map((parameters.colorGroups ?? []).map(group => [group.id, group]));
+        const groupKeyById = new Map((parameters.colorGroups ?? []).map((group, index) => [group.id, index]));
+        const regionByLabel = new Map<number, PixelRegion>();
+        for (const [index, region] of (regions ?? []).entries()) {
+            regionByLabel.set(region.label ?? index + 1, region);
+        }
+        const regionMap = regions && regions.length > 0 && regionSourceWidth && regionSourceHeight
+            ? rasterizeRegions(regions, regionSourceWidth, regionSourceHeight, nativeWidth, nativeHeight)
+            : null;
 
         let nativeAlpha: Uint8ClampedArray | null = null;
         if (preserveTransparency) {
@@ -240,10 +297,35 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
             const key = rgbToInt(r, g, b);
             const pxIdx = i >> 2;
 
+            // Thin outlines keep their original colour: the bleed guard skips
+            // -1 pixels and Phase 3 copies them straight through.
+            if (lineMask[pxIdx]) {
+                lowResIdxMap[pxIdx] = -1;
+                if (nativeAlpha) nativeAlpha[pxIdx] = nativePixelData[i + 3];
+                continue;
+            }
+
             if (preserveKeys.has(key)) {
                 lowResIdxMap[pxIdx] = -1;
                 if (nativeAlpha) nativeAlpha[pxIdx] = nativePixelData[i + 3];
                 continue;
+            }
+
+            // A region's location decides its group before colour does. This
+            // is what lets two visually identical areas in different parts of
+            // an illustration receive different recolours.
+            const regionLabel = regionMap ? regionMap[pxIdx] : 0;
+            if (regionLabel > 0) {
+                const region = regionByLabel.get(regionLabel);
+                const groupKey = region ? groupKeyById.get(region.colorGroupId) : undefined;
+                if (region && groupKey !== undefined) {
+                    const members = paletteIndex.groupPaletteIndices[groupKey];
+                    lowResIdxMap[pxIdx] = members && members.length > 0
+                        ? nearestPaletteInGroup(paletteIndex, groupKey, r, g, b)
+                        : -1; // group disabled: preserve these pixels
+                    if (nativeAlpha) nativeAlpha[pxIdx] = nativePixelData[i + 3];
+                    continue;
+                }
             }
 
             let pIdx = colorToIdxCache.get(key);
@@ -305,12 +387,15 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
         }
 
         const intensity = (disablePostProcessing ? 0 : smoothingLevels) / 100;
-        const k = 28 * (1 - intensity) + 8 * intensity, dz = 0.15 * (1 - intensity);
+        // The projection `t` already encodes the source antialiasing. A steep
+        // sigmoid used to crush mid values (t=0.3 became ~0.03), making edges
+        // jagged. Keep it close to identity with only a mild S-curve at high
+        // crispness, and never zero out midtones with a dead zone.
+        const k = 2.5 * (1 - intensity) + 0.8 * intensity;
         const sigmoidLUT = new Float32Array(1025);
         const s0 = 1 / (1 + Math.exp(-k * -0.5)), s1 = 1 / (1 + Math.exp(-k * 0.5));
         for (let i = 0; i <= 1024; i++) {
-            let t = i / 1024;
-            if (t < dz) t = 0; else if (t > (1 - dz)) t = 1;
+            const t = i / 1024;
             sigmoidLUT[i] = ((1 / (1 + Math.exp(-k * (t - 0.5)))) - s0) / (s1 - s0);
         }
 
@@ -327,34 +412,66 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
         // Generation stamps avoid filling both arrays for every output pixel.
         const rwStamp = new Uint32Array(maxGroups), rAdjStamp = new Uint32Array(maxGroups);
         let pixelStamp = 0;
-        const uC = new Uint16Array(maxGroups), sC = new Uint16Array(maxGroups);
+        const uC = new Uint32Array(maxGroups), sC = new Uint32Array(maxGroups);
         const sX = fWWidth / nativeWidth, sY = fWHeight / nativeHeight;
+        const tintByGroupKey: (TintSettings | undefined)[] = new Array(groupCount);
+        const lightNeutralByGroupKey = new Uint8Array(groupCount);
+        const neutralTinterByGroupKey = new Uint8Array(groupCount);
+        const tintCacheByGroup: (Map<number, number> | undefined)[] = new Array(groupCount);
+        for (let gKey = 0; gKey < groupCount; gKey++) {
+            const group = (parameters.colorGroups ?? [])[gKey];
+            const tint = group ? tintOverrides?.[group.id] : undefined;
+            tintByGroupKey[gKey] = tint;
+            if (!tint) continue;
+            if (isLightNeutralIdentity(tint)) lightNeutralByGroupKey[gKey] = 1;
+            if (!tint.isIdentity && tint.groupHasHue === false) neutralTinterByGroupKey[gKey] = 1;
+        }
+        let preparedSource: TintSource | null = null;
 
+        const xWeights = new Float64Array(5), yWeights = new Float64Array(5);
+        const pairDist = new Float64Array(25 * 25);
         for (let y = 0; y < fWHeight; y++) {
             if ((y & 63) === 0) postProgress(0.55 + 0.35 * (y / fWHeight));
             const ly = Math.min(nativeHeight - 1, (y / sY) | 0), nativeRow = ly * nativeWidth;
+            const fy = y / sY;
+            const y0 = Math.max(0, ly - 2), y1 = Math.min(nativeHeight - 1, ly + 2);
+            for (let ny = y0; ny <= y1; ny++) {
+                yWeights[ny - y0] = gaussianSpatialWeight(0, ny - fy);
+            }
             for (let x = 0; x < fWWidth; x++) {
                 const lx = Math.min(nativeWidth - 1, (x / sX) | 0), oIdx = (y * fWWidth + x) << 2;
                 const coreIndex = lowResIdxMap[nativeRow + lx];
 
-                // Preserved (disabled) pixels bypass palette reconstruction.
+                // Preserved pixels (disabled groups AND thin outlines) bypass
+                // palette reconstruction. Copy the original NATIVE pixel, not
+                // the smoothed upscale — a 1px outline must stay crisp.
                 if (coreIndex === -1) {
-                    outData[oIdx] = hResData[oIdx];
-                    outData[oIdx + 1] = hResData[oIdx + 1];
-                    outData[oIdx + 2] = hResData[oIdx + 2];
+                    const nativeOffset = (nativeRow + lx) << 2;
+                    outData[oIdx] = nativePixelData[nativeOffset];
+                    outData[oIdx + 1] = nativePixelData[nativeOffset + 1];
+                    outData[oIdx + 2] = nativePixelData[nativeOffset + 2];
                     outData[oIdx + 3] = nativeAlpha
                         ? nativeAlpha[nativeRow + lx]
-                        : hResData[oIdx + 3];
+                        : nativePixelData[nativeOffset + 3];
                     continue;
                 }
 
                 const rR = hResData[oIdx], rG = hResData[oIdx + 1], rB = hResData[oIdx + 2];
                 pixelStamp++;
                 let ucLen = 0;
-                const y0 = Math.max(0, ly - 2), y1 = Math.min(nativeHeight - 1, ly + 2);
+                // Use the *fractional* low-res position so a group's influence
+                // fades smoothly as a high-res pixel moves across the source
+                // pixel grid. Integer-distance tiers (1 / 0.5 / 0.2) made the
+                // blend change in steps, which shows up as jagged edges on
+                // detailed illustrations with fine boundaries.
+                const fx = x / sX;
                 const x0 = Math.max(0, lx - 2), x1 = Math.min(nativeWidth - 1, lx + 2);
+                for (let nx = x0; nx <= x1; nx++) {
+                    xWeights[nx - x0] = gaussianSpatialWeight(nx - fx, 0);
+                }
                 for (let ny = y0; ny <= y1; ny++) {
-                    const dy = Math.abs(ny - ly), nRow = ny * nativeWidth;
+                    const nRow = ny * nativeWidth;
+                    const wy = yWeights[ny - y0];
                     for (let nx = x0; nx <= x1; nx++) {
                         const nIdx = lowResIdxMap[nRow + nx];
                         if (nIdx < 0) continue;
@@ -364,7 +481,76 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                             rw[gKey] = 0;
                             uC[ucLen++] = gKey;
                         }
-                        rw[gKey] += (Math.abs(nx - lx) > 1 || dy > 1) ? 0.2 : (Math.abs(nx - lx) > 0 || dy > 0) ? 0.5 : 1.0;
+                        rw[gKey] += xWeights[nx - x0] * wy;
+                    }
+                }
+
+                // TINT MODE FAST PATH: transform the exact source pixel with
+                // each nearby group's tint and blend by smooth spatial weight.
+                if (isTint && tintOverrides) {
+                    let tr = 0, tg = 0, tb = 0, totalWeight = 0;
+                    const coreGroupKey = paletteToGroupKey[coreIndex];
+                    let tintedWeight = 0, coreWeight = 0, neutralTinter = false;
+                    for (let i = 0; i < ucLen; i++) {
+                        const gKey = uC[i];
+                        const tint = tintByGroupKey[gKey];
+                        if (!tint) continue;
+                        if (!tint.isIdentity) {
+                            tintedWeight += rw[gKey];
+                            if (neutralTinterByGroupKey[gKey]) neutralTinter = true;
+                        }
+                        if (gKey === coreGroupKey) coreWeight = rw[gKey];
+                    }
+                    const blendContext = { tintedWeight, coreWeight, neutralTinter };
+                    preparedSource = null;
+                    for (let i = 0; i < ucLen; i++) {
+                        const gKey = uC[i];
+                        const tint = tintByGroupKey[gKey];
+                        if (!tint) continue;
+                        let rr = rR, gg = rG, bb = rB;
+                        if (!tint.isIdentity) {
+                            // Flat/anime art repeats the same source colours;
+                            // cache the 24-bit result per group. A miss still
+                            // shares one source conversion per pixel.
+                            const cache = tintCacheByGroup[gKey] ?? (tintCacheByGroup[gKey] = new Map());
+                            const key = (rR << 16) | (rG << 8) | rB;
+                            const cached = cache.get(key);
+                            if (cached !== undefined) {
+                                rr = (cached >> 16) & 255;
+                                gg = (cached >> 8) & 255;
+                                bb = cached & 255;
+                            } else {
+                                preparedSource = prepareTintSource(rR, rG, rB, preparedSource ?? undefined);
+                                const tinted = applyTintToPrepared(
+                                    preparedSource,
+                                    (parameters.colorGroups ?? [])[gKey]?.baseHue ?? 0,
+                                    tint
+                                );
+                                rr = tinted.r; gg = tinted.g; bb = tinted.b;
+                                if (cache.size > 65536) cache.clear();
+                                cache.set(key, (rr << 16) | (gg << 8) | bb);
+                            }
+                        }
+                        const weight = rw[gKey] * (
+                            identityCanBleed(tint, blendContext, lightNeutralByGroupKey[gKey] === 1)
+                                ? 0.02
+                                : 1
+                        );
+                        tr += rr * weight;
+                        tg += gg * weight;
+                        tb += bb * weight;
+                        totalWeight += weight;
+                    }
+                    if (totalWeight > 0) {
+                        outData[oIdx] = tr / totalWeight;
+                        outData[oIdx + 1] = tg / totalWeight;
+                        outData[oIdx + 2] = tb / totalWeight;
+                        outData[oIdx + 3] = nativeAlpha
+                            ? (aI === 0
+                                ? nativeAlpha[nativeRow + lx]
+                                : (aSigmoidLUT[hResData[oIdx + 3]] * 255) | 0)
+                            : 255;
+                        continue;
                     }
                 }
 
@@ -379,18 +565,32 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                 }
 
                 let scLen = 0;
+                if (ucLen > 2) {
+                    // The geometric filter below is O(unique³); precompute the
+                    // pair distances once instead of recomputing them inside
+                    // the triple loop.
+                    for (let i = 0; i < ucLen; i++) {
+                        const gI = uC[i];
+                        for (let j = i + 1; j < ucLen; j++) {
+                            const gJ = uC[j];
+                            const distance = getDistSq(
+                                colorR[gI], colorG[gI], colorB[gI],
+                                colorR[gJ], colorG[gJ], colorB[gJ]
+                            );
+                            pairDist[i * ucLen + j] = distance;
+                            pairDist[j * ucLen + i] = distance;
+                        }
+                    }
+                }
                 cand: for (let i = 0; i < ucLen; i++) {
                     const gKeyI = uC[i];
-                    const rI = colorR[gKeyI], gI = colorG[gKeyI], bI = colorB[gKeyI];
                     for (let j = 0; j < ucLen; j++) {
                         const gKeyJ = uC[j]; if (gKeyJ === gKeyI) continue;
-                        const rJ = colorR[gKeyJ], gJ = colorG[gKeyJ], bJ = colorB[gKeyJ];
                         for (let k = 0; k < ucLen; k++) {
                             const gKeyK = uC[k]; if (gKeyK === gKeyI || gKeyJ === gKeyK) continue;
-                            const rK = colorR[gKeyK], gK = colorG[gKeyK], bK = colorB[gKeyK];
-                            const dAB = getDistSq(rJ, gJ, bJ, rK, gK, bK);
-                            const dAC = getDistSq(rJ, gJ, bJ, rI, gI, bI);
-                            const dBC = getDistSq(rK, gK, bK, rI, gI, bI);
+                            const dAB = pairDist[j * ucLen + k];
+                            const dAC = pairDist[j * ucLen + i];
+                            const dBC = pairDist[k * ucLen + i];
                             // Tightened from 1.21 to 1.02 and removed 100 noise floor for low-contrast edges
                             if (dAC + dBC + 2 * Math.sqrt(dAC * dBC) < dAB * 1.02 && rw[gKeyJ] > rw[gKeyI] && rw[gKeyK] > rw[gKeyI]) continue cand;
                         }
@@ -462,13 +662,19 @@ self.onmessage = async (e: MessageEvent<WorkerMessage>) => {
                                 if (getDistSq(hResData[nI], hResData[nI + 1], hResData[nI + 2], mr, mg, mb) < rDSq * (0.6 + intensity * 0.2)) { ok = true; break search; }
                             }
                         }
-                        // Keep a small blend instead of snapping fully: a
-                        // hard 0/1 flip is what makes recoloured edges look
-                        // jagged, especially when the two target colours are
-                        // far apart in tint mode.
-                        if (!ok) t = t < 0.5 ? 0.12 : 0.88;
+                        // If the local neighbourhood contains the midpoint,
+                        // the projection is trustworthy — keep it. Otherwise
+                        // the two chosen groups do not straddle this pixel's
+                        // source colour; snap palette mode for crisp flags,
+                        // but keep a gentle 0.3/0.7 blend in tint mode so
+                        // antialiased outlines do not become stair-stepped.
+                        if (!ok) t = recolorMode === 'palette'
+                            ? (t < 0.5 ? 0 : 1)
+                            : (t < 0.5 ? 0.3 : 0.7);
                     }
-                    if (t > 0 && t < 0.25 && getDistSq(rR, rG, rB, c1r, c1g, c1b) < lSq * (0.05 * (1 - intensity))) t = 0.08;
+                    if (recolorMode !== 'palette' && t > 0 && t < 0.25 && getDistSq(rR, rG, rB, c1r, c1g, c1b) < lSq * (0.05 * (1 - intensity))) {
+                        t = 0.2;
+                    }
                     const fT = sigmoidLUT[(t * 1024) | 0];
                     outData[oIdx] = (pTR[bAIdx] + fT * (pTR[bBIdx] - pTR[bAIdx])) | 0;
                     outData[oIdx + 1] = (pTG[bAIdx] + fT * (pTG[bBIdx] - pTG[bAIdx])) | 0;

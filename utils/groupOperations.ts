@@ -1,6 +1,8 @@
 import type {
   ColorGroup,
   ColorInstance,
+  ImageFeature,
+  PixelRegion,
   Supergroup,
   TintSettings,
 } from '../types';
@@ -8,6 +10,8 @@ import { calculateGroupBaseHue, getColorDistance, hexToRgb } from './colorUtils'
 
 export interface GroupState {
   colorGroups: ColorGroup[];
+  /** Spatially connected regions; colour groups remain the coarse control. */
+  regions: PixelRegion[];
   manualLayerIds: string[];
   selectedInGroup: Record<string, string>;
   enabledGroups: Set<string>;
@@ -22,6 +26,7 @@ export interface GroupOperationOptions {
 
 export const createEmptyGroupState = (): GroupState => ({
   colorGroups: [],
+  regions: [],
   manualLayerIds: [],
   selectedInGroup: {},
   enabledGroups: new Set(),
@@ -34,7 +39,13 @@ const defaultCreateId = (): string =>
   `group-${Math.random().toString(36).slice(2, 7)}`;
 
 const cloneState = (state: GroupState): GroupState => ({
-  colorGroups: state.colorGroups.map((group) => ({ ...group, members: [...group.members] })),
+  colorGroups: state.colorGroups.map((group) => ({
+    ...group,
+    members: [...group.members],
+    featureIds: [...(group.featureIds ?? [])],
+    regionIds: [...(group.regionIds ?? [])],
+  })),
+  regions: state.regions.map((region) => ({ ...region, bbox: { ...region.bbox }, centroid: { ...region.centroid }, spans: [...region.spans] })),
   manualLayerIds: [...state.manualLayerIds],
   selectedInGroup: { ...state.selectedInGroup },
   enabledGroups: new Set(state.enabledGroups),
@@ -53,6 +64,21 @@ function dedupeMembers(members: ColorInstance[]): ColorInstance[] {
     } else {
       byHex.set(key, { ...member, hex: key });
     }
+  }
+  return [...byHex.values()];
+}
+
+/** Merge colour samples by hex, accumulating pixel counts (deterministic order). */
+export function mergeColorInstances(
+  existing: ColorInstance[],
+  incoming: ColorInstance[]
+): ColorInstance[] {
+  const byHex = new Map<string, ColorInstance>();
+  for (const color of [...existing, ...incoming]) {
+    const key = color.hex.toLowerCase();
+    const current = byHex.get(key);
+    if (current) current.count += color.count;
+    else byHex.set(key, { ...color, hex: key });
   }
   return [...byHex.values()];
 }
@@ -123,6 +149,14 @@ function cleanupReferences(state: GroupState, removedIds: string[]): GroupState 
     }))
     .filter((group) => group.memberGroupIds.length >= 2);
 
+  state.regions = state.regions.filter((region) => !removed.has(region.colorGroupId));
+  // Region ownership must not keep pointing at shapes that were deleted.
+  const validRegionIds = new Set(state.regions.map((region) => region.id));
+  state.colorGroups = state.colorGroups.map((group) => ({
+    ...group,
+    regionIds: (group.regionIds ?? []).filter((id) => validRegionIds.has(id)),
+  }));
+
   return state;
 }
 
@@ -154,6 +188,23 @@ export function findGroupStateViolations(state: GroupState): string[] {
   for (const id of manualIds) {
     if (groupIds.has(id)) violations.push(`manual layer ${id} is also a color group`);
     allLayerIds.add(id);
+  }
+
+  const regionById = new Map(state.regions.map((region) => [region.id, region]));
+  for (const region of state.regions) {
+    if (!groupIds.has(region.colorGroupId)) {
+      violations.push(`region ${region.id} references missing group ${region.colorGroupId}`);
+    }
+  }
+  for (const group of state.colorGroups) {
+    for (const regionId of group.regionIds ?? []) {
+      const region = regionById.get(regionId);
+      if (!region) {
+        violations.push(`group ${group.id} references missing region ${regionId}`);
+      } else if (region.colorGroupId !== group.id) {
+        violations.push(`region ${regionId} is owned by ${group.id} but assigned to ${region.colorGroupId}`);
+      }
+    }
   }
 
   for (const id of state.enabledGroups) {
@@ -188,6 +239,54 @@ export function findGroupStateViolations(state: GroupState): string[] {
   return violations;
 }
 
+/** Move a detected feature from one colour group to another (or a new group). */
+export function moveFeatureToGroup(
+  source: GroupState,
+  feature: ImageFeature,
+  sourceGroupId: string,
+  targetGroupId: string | 'new',
+  options: GroupOperationOptions = {}
+): GroupState {
+  const state = cloneState(source);
+  if (targetGroupId === sourceGroupId) return source;
+
+  state.colorGroups = state.colorGroups.map((group) => ({
+    ...group,
+    featureIds: (group.featureIds ?? []).filter((id) => id !== feature.id),
+  }));
+
+  if (targetGroupId === 'new') {
+    const id = (options.createId ?? defaultCreateId)();
+    const rgb = hexToRgb(feature.meanHex) ?? { r: 128, g: 128, b: 128 };
+    const member: ColorInstance = {
+      hex: feature.meanHex,
+      rgb,
+      count: feature.pixelCount,
+    };
+    state.colorGroups = [...state.colorGroups, {
+      id,
+      members: [member],
+      totalCount: feature.pixelCount,
+      representativeHex: feature.meanHex,
+      baseHue: calculateGroupBaseHue([member]),
+      featureIds: [feature.id],
+      regionIds: [],
+      deletable: true,
+    }];
+    state.selectedInGroup[id] = feature.meanHex;
+    state.enabledGroups.add(id);
+    return state;
+  }
+
+  if (!state.colorGroups.some((group) => group.id === targetGroupId)) return source;
+  state.colorGroups = state.colorGroups.map((group) =>
+    group.id === targetGroupId
+      ? { ...group, featureIds: [...(group.featureIds ?? []), feature.id] }
+      : group
+  );
+  return state;
+}
+
 export function moveColorToGroup(
   source: GroupState,
   colorHex: string,
@@ -209,6 +308,7 @@ export function moveColorToGroup(
     (member) => member.hex.toLowerCase() !== color.hex.toLowerCase()
   );
   let sourceRemoved = false;
+  let resolvedTargetId: string | undefined;
 
   if (remainingMembers.length === 0) {
     state.colorGroups = state.colorGroups.filter((group) => group.id !== sourceGroupId);
@@ -227,11 +327,13 @@ export function moveColorToGroup(
 
   if (targetGroupId === 'new') {
     const id = (options.createId ?? defaultCreateId)();
+    resolvedTargetId = id;
     const group = makeGroup(id, [{ ...color }], color.hex);
     state.colorGroups = [...state.colorGroups, group];
     state.selectedInGroup[id] = color.hex;
     state.enabledGroups.add(id);
   } else if (state.manualLayerIds.includes(targetGroupId)) {
+    resolvedTargetId = targetGroupId;
     const targetHex = state.selectedInGroup[targetGroupId] || '#ffffff';
     const targetRgb = hexToRgb(targetHex);
     if (!targetRgb) return source;
@@ -246,6 +348,7 @@ export function moveColorToGroup(
     state.selectedInGroup[targetGroupId] = targetHex;
     state.enabledGroups.add(targetGroupId);
   } else {
+    resolvedTargetId = targetGroupId;
     const targetGroup = state.colorGroups.find((group) => group.id === targetGroupId);
     if (!targetGroup) return source;
 
@@ -259,6 +362,24 @@ export function moveColorToGroup(
   }
 
   if (sourceRemoved) {
+    // The source group disappears, but its shapes belong to the colour that
+    // just moved. Re-home them instead of letting cleanupReferences delete
+    // every spatial region.
+    if (resolvedTargetId) {
+      state.regions = state.regions.map((region) =>
+        region.colorGroupId === sourceGroupId
+          ? { ...region, colorGroupId: resolvedTargetId! }
+          : region
+      );
+      const movedRegionIds = state.regions
+        .filter((region) => region.colorGroupId === resolvedTargetId)
+        .map((region) => region.id);
+      state.colorGroups = state.colorGroups.map((group) =>
+        group.id === resolvedTargetId
+          ? { ...group, regionIds: [...new Set([...(group.regionIds ?? []), ...movedRegionIds])] }
+          : group
+      );
+    }
     cleanupReferences(state, [sourceGroupId]);
   }
 
@@ -309,6 +430,16 @@ export function mergeGroups(
   }
 
   const merged = makeGroup(targetGroupId, targetMembers, preferredTarget);
+  // Carry over both groups' spatial children. makeGroup builds a fresh object,
+  // so without this the merged group loses all its shape thumbnails.
+  merged.featureIds = [...new Set([
+    ...(targetGroup?.featureIds ?? []),
+    ...(sourceGroup?.featureIds ?? []),
+  ])];
+  merged.regionIds = [...new Set([
+    ...(targetGroup?.regionIds ?? []),
+    ...(sourceGroup?.regionIds ?? []),
+  ])];
   const targetExists = state.colorGroups.some((group) => group.id === targetGroupId);
 
   state.colorGroups = state.colorGroups
@@ -336,6 +467,10 @@ export function mergeGroups(
   }
   delete state.tintOverrides[sourceGroupId];
 
+  // Merging must keep the source group's shapes, not delete them via cleanup.
+  state.regions = state.regions.map((region) =>
+    region.colorGroupId === sourceGroupId ? { ...region, colorGroupId: targetGroupId } : region
+  );
   cleanupReferences(state, [sourceGroupId]);
 
   return state;
@@ -389,14 +524,65 @@ export function recomputeGroups(
 
   const keptIds = new Set(state.colorGroups.map((group) => group.id));
   const removedIds = [...previousIds].filter((id) => !keptIds.has(id));
+  if (removedIds.length > 0) {
+    const removed = new Set(removedIds);
+    const survivingReps = state.colorGroups.map((group) => ({
+      id: group.id,
+      rgb: hexToRgb(state.selectedInGroup[group.id] || group.representativeHex || group.members[0]?.hex || ''),
+    })).filter((entry): entry is { id: string; rgb: { r: number; g: number; b: number } } => entry.rgb !== null);
+
+    state.regions = state.regions.map((region) => {
+      if (!removed.has(region.colorGroupId)) return region;
+      const rgb = hexToRgb(region.memberHex);
+      let target = survivingReps[0]?.id;
+      let best = Infinity;
+      if (rgb) {
+        for (const candidate of survivingReps) {
+          const distance = getColorDistance(rgb, candidate.rgb);
+          if (distance < best) { best = distance; target = candidate.id; }
+        }
+      }
+      return target ? { ...region, colorGroupId: target } : region;
+    });
+
+    // Rebuild ownership from the real regions so removed groups cannot leave
+    // dangling region ids behind.
+    const regionIdsByGroup = new Map<string, string[]>();
+    for (const region of state.regions) {
+      const list = regionIdsByGroup.get(region.colorGroupId) ?? [];
+      list.push(region.id);
+      regionIdsByGroup.set(region.colorGroupId, list);
+    }
+    state.colorGroups = state.colorGroups.map((group) => ({
+      ...group,
+      regionIds: regionIdsByGroup.get(group.id) ?? [],
+    }));
+  }
   cleanupReferences(state, removedIds);
 
   return state;
 }
 
 export function removeManualLayer(source: GroupState, id: string): GroupState {
+  if (source.colorGroups.some((group) => group.id === id)) return removeGroup(source, id);
   if (!source.manualLayerIds.includes(id)) return source;
   const state = cloneState(source);
   state.manualLayerIds = state.manualLayerIds.filter((layerId) => layerId !== id);
   return cleanupReferences(state, [id]);
+}
+
+/** Delete a real colour group created from a shape or part selection. */
+export function removeGroup(source: GroupState, id: string): GroupState {
+  if (!source.colorGroups.some((group) => group.id === id)) return source;
+  const state = cloneState(source);
+  state.colorGroups = state.colorGroups.filter((group) => group.id !== id);
+  state.manualLayerIds = state.manualLayerIds.filter((layerId) => layerId !== id);
+  return cleanupReferences(state, [id]);
+}
+
+/** The trash action is shared by manual palette layers and deletable groups. */
+export function removeLayerOrGroup(source: GroupState, id: string): GroupState {
+  return source.colorGroups.some((group) => group.id === id)
+    ? removeGroup(source, id)
+    : removeManualLayer(source, id);
 }

@@ -1,6 +1,6 @@
 # Irodori quality plan
 
-Status: **Phase 0 and Phase 1 complete; Phase 2 in progress.** See the progress log at the end.
+Status: **Phases 0–6 complete; Phase 7 and auto-part hardening in progress.** See the progress log at the end.
 
 ## Progress log
 
@@ -41,7 +41,7 @@ Implemented since the first review:
 - Added a global `:focus-visible` outline using the accent token and removed `outline-none` overrides.
 - Raised the smallest arbitrary text sizes through the new type tokens (8→9px, 9→10px, 10→11px).
 - Removed hover-revealed secondary actions: the actions menu is touch-only (drag covers the same actions on desktop). A single editor button opens the colour picker in Palette mode and the tint dialog in Tint mode.
-- Grey/white areas can now be tinted: `includeAchromatic` (default on) applies hue/saturation to neutrals, with a checkbox in the tint dialog. Identity tints still leave greys unchanged.
+- Tinting preserves each pixel's chroma magnitude, so neutrals stay neutral without a separate mode. The old `includeAchromatic` flag and checkbox were later removed entirely.
 - Edge reassignment now picks the nearest palette member of the target group (`nearestPaletteInGroup`) instead of the group's first member, which removes arbitrary shade jumps at boundaries in tint mode.
 - Phase 3 no longer snaps blended edge pixels fully to 0/1; it keeps a small residual blend, reducing jagged edges when target colours are far apart.
 - Tint mode uses per-member tints only for genuinely multi-colour groups; single-colour groups get an absolute recolour target.
@@ -57,6 +57,7 @@ Implemented since the first review:
 - Added unit/performance tests for downscaling, LUT accuracy/build time, and compression reporting.
 - Added SVG `currentColor` inheritance and 4-digit-hex extraction/recolor coverage.
 - Phase 3 now uses generation-stamped touched-key arrays, removing two full `fill(0)` passes per output pixel.
+- Fixed auto part detection: the feature grower treated its tolerance as a squared distance, so the default of 20 was an effective distance of ~4.5 and split shaded parts into dozens of shards. Tolerance is now a true perceptual distance, chosen from image texture (16 flat → 22 shaded); detected parts are the same regions the worker recolours; soft same-group fragments merge while strong edges and remnants stay separate; cross-group boundary pixels stay out of worker regions so palette mode still snaps edges. Clicking a part is the default interaction, with brush/detail/unassigned/eraser moved behind **Correct**. See §14.
 
 ## 1. Baseline
 
@@ -647,3 +648,190 @@ These are product/behavior decisions that tests should encode:
 - Refactoring state and processing simultaneously makes regressions hard to attribute; keep them in separate phases.
 - Dependency upgrades may change build behavior; do them in an isolated PR.
 - “Quality” for edge smoothing is partly subjective; define metrics and fixture expectations explicitly.
+
+---
+
+## 10. Implementation log — location-aware recolouring
+
+See [docs/location-aware-investigation.md](location-aware-investigation.md) for the full design and
+measurements. Implemented in this pass:
+
+- [x] Exact k-d-tree nearest-colour search (`utils/processing/colorKdTree.ts`) used by the 32³ LUT,
+      the per-group member lookup, and region seeding. Compiled-Node LUT build at P=5 000 dropped
+      from ~6.5 s to ~0.2 s; output is bit-for-bit identical to a full scan (test asserts this).
+- [x] Bounded density scoring in `buildGroups` (64 anchors for large groups): 50 000 unique colours
+      went from ~95 s to ~1.6 s.
+- [x] Dense quantised colour→group lookup in `buildHighlightMasks`: 2048² went from ~416 ms to
+      ~132 ms on the main thread.
+- [x] `PixelRegion` / `RleSpan` model with deterministic ids, connected-component extraction in the
+      analysis worker (`utils/processing/regions.ts`), and RLE rasterisation in the raster worker.
+      Phase 1 now chooses a pixel's group from its region before falling back to colour.
+- [x] Structure-aware adjustment: the analysis worker transfers a source-resolution region label
+      map, so selection works on whole detected shapes instead of pixel circles. Tools are
+      **Pick shape** (click a shape), **Brush** (a rough stroke snaps to every region it touches),
+      plus **Detail** (paint raw pixels, including pixels in no region), **Unassigned** (a colour-
+      tolerant wand over pixels outside every region), and **Eraser**. Rectangle and lasso were
+      removed: once selection snaps to whole shapes they only re-selected the same regions.
+      A region list, hover feedback, and a **Similar** action (every shape in the same colour
+      groups) complete the help. Magnifier colour selection feeds the same workflow. The single
+      numeric control is now labelled contextually (**Hit radius** for Brush/Pick, **Brush size**
+      for Detail, **Colour match** for Unassigned) with an inline explanation of its effect.
+- [x] Groups now own shapes: `ColorGroup.regionIds`, a group-card badge showing shape/pixel counts,
+      and sampled source colours from the selection. **New group from selection** creates a real
+      group with those colours and swatches instead of an empty manual placeholder; **Assign**
+      merges the selection's colours into the target group and transfers shape ownership.
+- [x] Tests: k-d-tree exactness and hint handling, LUT exactness plus a 1 000-colour budget,
+      large-group nearest-member exactness, region determinism/spans/speck handling, and four E2E
+      tests covering brush selection, whole-shape picking, unassigned-pixel selection, colour
+      selection, and a real (non-empty) group created from a shape; plus a unit test for colour
+      merging.
+
+Still open: element-level regions for SVG (the SVG recolor plan remains paint/hex keyed), and
+region-aware representatives in Phase 2/3 (currently still group averages). These do not block the
+raster workflow.
+
+---
+
+## 11. Colour-and-feature breakdown (see feature-segmentation-investigation.md)
+
+- [x] Measured why colour-only grouping fails on anime art (one 44k-pixel region at the default
+      threshold), and rejected edge-based segmentation after prototyping it.
+- [x] Added colour-tolerance feature extraction (`utils/processing/features.ts`), tolerance 20,
+      minimum 60 px, with RLE spans, mean colour, position label and border flag.
+- [x] Features are owned by colour groups by default (`featureIds`), shown as highlighted thumbnails
+      inside each group card. Drag a part to another group or use its menu to move it / select it on
+      the image; moving creates the matching region so the output changes too.
+- [x] Grouping-slider rebuild preserves `featureIds`/`regionIds` and re-homes orphans to the nearest
+      surviving colour group — shapes no longer disappear when the slider moves.
+- [x] Adjust bar has a self-explaining **?** panel describing each tool, their interaction and the
+      pick → target group → assign workflow.
+- [x] Part chips highlight their pixels on hover, matching colour-group hover feedback.
+- [x] Every colour group has at least one selectable part: unclaimed pixels become a remnant part,
+      and the old ten-group cap was removed so small distinct colours stay recolourable.
+- [x] E2E tests covering feature/group integration, the slider regression, the anime fixture, and a
+      green part that highlights on hover and recolours to red.
+
+Open: semantic names (needs a segmentation model), automatic merging of disconnected hair parts,
+and a larger/filterable feature gallery.
+
+---
+
+## 12. Adaptive colour grouping distance
+
+- [x] Replaced the fixed default of 45 with `chooseDistanceThreshold()` /
+      `extractColorGroupsAuto()` ([colorUtils.ts](/root/irodori/utils/colorUtils.ts)), which scans
+      candidate distances with a cheap grouping pass and prefers a threshold keeping 5–12
+      significant groups with no group above ~55% of the image.
+- [x] Analysis worker returns `suggestedThreshold`; the slider starts at the image-specific value.
+- [x] Removed the last ten-group cap from the slider's regroup path
+      ([useGroupingDistance.ts](/root/irodori/hooks/useGroupingDistance.ts)) — low thresholds can now
+      show all significant colour groups instead of silently dropping the tail.
+- [x] Added unit tests for flat, detailed and broad-spectrum images; see
+      [auto-grouping-investigation.md](/root/irodori/docs/auto-grouping-investigation.md).
+
+- [x] Remnant parts now cover **all** unclaimed pixels via nearest-colour-group assignment (100%
+      coverage on the fixtures), minimum feature size lowered to 60 px, and the 10-group cap removed.
+- [x] Palette mode defaults to an exact flat recolour (`preserveShading` off) and hard-snaps edge
+      blends; tint mode keeps the residual blend. E2E asserts canonical pixels and crisp edges.
+
+- [x] Auto-select the default recolour method from image texture: flat/vector images use palette
+      mode, detailed artwork uses tint mode ([imageStyle.ts](/root/irodori/utils/imageStyle.ts)).
+      SVG uploads keep palette mode. Unit tests cover flat, gradient and hard-edged colour cases.
+
+- [x] Mobile layout: full-height Edit/Preview tabs (a split pane proved unreadable), collapsed part
+      chips and fine-tuning sliders, Apply reachable in both tabs; tabs are CSS-only to avoid
+      re-rendering the control tree (~700 ms → ~89 ms), with internal scrolling verified; see
+      [mobile-layout-investigation.md](/root/irodori/docs/mobile-layout-investigation.md).
+
+- [x] Oklab tinting preserves perceptual lightness (dark folds stay dark) and chroma magnitude
+      (neutrals stay neutral with no special mode). Removed the `includeAchromatic` flag/checkbox and
+      the obsolete Preserve Shading toggle. Fixed the `extractFeatures` working-label overflow on
+      large images (both the working and returned maps are 32-bit).
+      See [tint-color-science.md](/root/irodori/docs/tint-color-science.md).
+
+- [x] Tint mode applies the pure Oklab tint directly to each source pixel, preserving antialiased
+      edges instead of quantising them through the palette (0.119 → 0.302 intermediate-pixel ratio,
+      source 0.288). See [edge-quality.md](/root/irodori/docs/edge-quality.md).
+
+Open: expose the auto-selection score in the UI so users can see why a threshold/mode was chosen.
+
+---
+
+## 13. Hardening pass (review fixes)
+
+- [x] All palette/group/region indices widened from 16-bit to 32-bit. A 34 000-group palette used
+      to throw in `buildPaletteIndex`; the new boundary test covers it. Palette-entry indices,
+      group keys, region labels and sampled LUT values are all 32-bit.
+- [x] `analyzeImageStyle` uses a fixed ~50k sample budget. The old two-axis stride sampled only 625
+      pixels on a 4 MP image, so a four-colour flag was classified as tint mode.
+- [x] Region labels are stable (`PixelRegion.label`) instead of array ordinals. Editing/merging/
+      deleting a shape no longer shifts every later selection. A regression E2E selects another
+      shape after a shape edit.
+- [x] Colour moves/merges/recomputes re-home regions instead of deleting them; shape-created groups
+      are deletable real groups and no longer appear in `manualLayerIds`.
+- [x] Partial brush/detail selections subtract their spans from existing regions. A one-pixel brush
+      no longer deletes a whole background shape.
+- [x] Debug exports omit the derived label map (4 MP: 5.8 s / 10 MB saved) and use compact JSON.
+      Imports validate nested state, rebuild the map from regions, reject configs without a source,
+      and clear transient selection/picker state.
+- [x] Tint hot path shares one source conversion per pixel, caches hue directions, and caches
+      transformed source colours per group. Tint E2E runtimes dropped by roughly a third on the
+      device.
+- [x] Analysis avoids the redundant manual-threshold grouping pass, uses a 32³ LUT for remnant
+      assignment (4 MP: ~11 s → ~2 s), scales the minimum region size with image area, and caches
+      HSL values for auto-threshold scanning (50k colours: ~7.4 s → ~2.8 s).
+- [x] SVG upload resets the method to palette (tested after a tinted raster), analysis workers are
+      recreated on upload, and selection tools/state reset per image.
+- [x] Mobile tab radios are focusable (`sr-only` + focus-visible outline) rather than `display:none`.
+
+---
+
+## 14. Auto part detection (no manual painting)
+
+The goal is that a user clicks a visible part and recolours it, without painting a mask. The
+original feature grower could not do that:
+
+- `extractFeatures` compared `perceptualDistSq(...)` (a **squared** distance) against `tolerance`
+  (20), so the real budget was a distance of ~4.5. On the 227×284 anime fixture that produced
+  **99 fragments**; hair highlights, folds and antialiasing each became separate parts.
+- Features were only a sidebar model. The worker's label map came from `extractRegions`, which
+  kept only exact palette-member colours, so "Pick shape" selected one shade of a part rather than
+  the part the user saw.
+
+Changes:
+
+- `tolerance` is documented and implemented as a true perceptual distance.
+  `suggestFeatureTolerance()` uses the existing sampled style: `uniqueRatio < 0.02` (flat art) gets
+  16; detailed art gets `16 + (meanGradient - 2) × 0.3`, capped at 22. The anime fixture chooses 20,
+  the wavy Union Jack 18, the ribbon 18, and the cross 16.
+- The analysis worker turns detected parts into the **same** `PixelRegion`s the processing worker
+  consumes (`buildFeatureRegions`). The UI and output now share one shape model, so a click maps to
+  exactly the pixels the worker will recolour.
+- `mergeFeatureFragments()` joins adjacent fragments of the same colour group when their shared
+  boundary averages at most 24/765 per-pixel channel difference. Hair against a same-coloured
+  background (average 74) and hair against skin stay separate; the wavy flag's red diagonal
+  fragments (average 6–8) become one part. Remnant features are never folded into a real part, so a
+  part never selects scattered leftovers.
+- Cross-group boundary pixels are excluded from worker regions. Leaving antialiased blends inside a
+  palette-mode region baked the blend into the target and raised the wavy-flag intermediate-pixel
+  metric from ~1k to ~16k; eroding those pixels from the region restores the edge pipeline and the
+  metric falls to ~4.7k.
+- The initial selection tool is **Pick shape** and clicking a part is the primary path. Brush,
+  detail, unassigned and the part picker moved behind **Correct**; hit radius is only shown with
+  the tools that use it. The target-group dropdown shows the group's source hex and part count
+  instead of an internal `group-…` id.
+
+Measured on the committed fixtures (`extractFeatures` + merge; regions exclude boundary pixels):
+
+| Fixture | Before (effective d≈4.5) | After |
+|---|---:|---:|
+| anime portrait | 99 features | 75 parts; hair 17 315 px, face 3 959 px, one click recolours only the hair |
+| wavy Union Jack | 113 features, red diagonals fragmented | 60 parts, each red diagonal one part |
+| green ribbon | 75 features | 49 parts |
+| red cross | 28 features | 16 parts |
+| flat flag | 4 features | 4 unchanged quadrants |
+
+Tests: 192 unit/property/integration tests and 31 Playwright tests pass. The new E2E test
+`one click on an auto-detected part recolours only that part` proves the hair can be split into a
+new group and turned green while the face and same-coloured background keep their pixels. The
+palette-edge guard still passes at 1X (exact target pixels >20k, intermediate <8k).

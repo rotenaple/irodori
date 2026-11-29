@@ -1,13 +1,19 @@
 import React, { useState, useRef, useEffect, useCallback, useLayoutEffect, useMemo } from 'react';
 import { formatSize } from '../utils/formatUtils';
-import { hexToRgb, hslToRgb, rgbToHsl } from '../utils/colorUtils';
+import { hexToRgb, hslToRgb, rgbToHex, rgbToHsl } from '../utils/colorUtils';
 import {
   buildHighlightMasks,
   createPixelHexReader,
   rgbaKey,
   type HighlightMasks,
 } from '../utils/highlightMasks';
-import { ColorGroup, PixelArtConfig } from '../types';
+import { perceptualDistSq } from '../utils/processing/distance';
+import { ColorGroup, ColorInstance, ImageFeature, PixelArtConfig, PixelRegion, RleSpan, ShapeSelection } from '../types';
+
+export interface FeatureSelectionRequest {
+  spans: RleSpan[];
+  nonce: number;
+}
 
 interface ImageWorkspaceProps {
   image: string | null;
@@ -25,7 +31,22 @@ interface ImageWorkspaceProps {
   mobileViewTarget: { id: string, type: 'group' | 'color' } | null;
   onClearMobileView: () => void;
   pixelArtConfig: PixelArtConfig;
+  regions: PixelRegion[];
+  /** Detected parts, for hover highlighting from the left bar. */
+  features: ImageFeature[];
+  /** Source-resolution pixel -> region label map from analysis. */
+  regionLabelMap: Uint32Array | null;
+  /** A feature picked from the left bar, applied to the raw-pixel mask. */
+  featureSelection: FeatureSelectionRequest | null;
+  /** Part hovered in the left bar, highlighted over the source image. */
+  hoveredFeatureId?: string | null;
+  /** Commit a structure-aware selection to the region model. */
+  onCommitSelection: (selection: ShapeSelection, action: 'assign' | 'new', groupId: string) => void;
+  /** Changes on every upload/replay so transient selection state resets. */
+  resetToken?: number;
 }
+
+type SelectionTool = 'pan' | 'select' | 'brush' | 'detail' | 'unassigned' | 'eraser';
 
 const MAGNIFIER_SIZE = 245;
 const ZOOM_PIXELS = 35;
@@ -38,7 +59,14 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   isSvg,
   mobileViewTarget,
   onClearMobileView,
-  pixelArtConfig
+  pixelArtConfig,
+  regions,
+  features,
+  regionLabelMap,
+  featureSelection,
+  hoveredFeatureId,
+  onCommitSelection,
+  resetToken
 }) => {
   const [magnifierPos, setMagnifierPos] = useState<{
     screenX: number,
@@ -67,12 +95,14 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   const targetPosRef = useRef<{ x: number, y: number } | null>(null);
   const currentPosRef = useRef<{ x: number, y: number } | null>(null);
   const rafRef = useRef<number | null>(null);
+  const selectionToolRef = useRef<SelectionTool>('select');
 
   const [layoutDims, setLayoutDims] = useState<{ width: number, height: number } | null>(null);
   const [activeImageDims, setActiveImageDims] = useState<{ width: number, height: number } | null>(null);
 
   // 1. Load Processed Image and cache its pixels for the magnifier.
   useEffect(() => {
+    let cancelled = false;
     if (!processedImage) {
       setProcessedData(null);
       setProcessedDimensions(null);
@@ -80,8 +110,8 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     }
 
     const img = new Image();
-    img.src = processedImage;
     img.onload = () => {
+      if (cancelled) return;
       const offCanvas = document.createElement('canvas');
       offCanvas.width = img.width;
       offCanvas.height = img.height;
@@ -97,14 +127,17 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
         setActiveImageDims({ width: img.width, height: img.height });
       }
     };
+    img.src = processedImage;
+    return () => { cancelled = true; };
   }, [processedImage, activeTab]);
 
   // 2. Track Original Image Dims & Cache Data
   useEffect(() => {
+    let cancelled = false;
     if (activeTab === 'original' && image) {
       const img = new Image();
-      img.src = image;
       img.onload = () => {
+        if (cancelled) return;
         let w = img.width;
         let h = img.height;
 
@@ -127,10 +160,12 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
           setSourceDimensions({ w, h });
         }
       };
+      img.src = image;
     } else {
       setSourceData(null);
       setSourceDimensions(null);
     }
+    return () => { cancelled = true; };
   }, [image, activeTab, isSvg]);
 
   // Precompute group masks once per image/group change. Hovering then only
@@ -299,7 +334,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
   }, [activeTab, sourcePixelHex, processedPixelHex, sourceDimensions, processedDimensions, updateMagnifierState]);
 
   const handleMouseMove = useCallback((e: React.MouseEvent) => {
-    if (magnifierPos?.locked) return;
+    if (selectionToolRef.current !== 'pan' || magnifierPos?.locked) return;
     targetPosRef.current = { x: e.clientX, y: e.clientY };
     if (!rafRef.current) {
       rafRef.current = requestAnimationFrame(animate);
@@ -352,7 +387,383 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
     return { top, left };
   })();
 
+  // --- STRUCTURE-AWARE SELECTION ---
+  // The analysis worker supplies a label map giving the region under every
+  // source pixel. Selection works on whole regions, so a rough stroke snaps to
+  // the actual shapes in the image instead of painting an imprecise circle.
+  const [selectionTool, setSelectionTool] = useState<SelectionTool>('select');
+  useEffect(() => {
+    selectionToolRef.current = selectionTool;
+    // The magnifier belongs to the inspect tool; a stale one would intercept
+    // part clicks after switching back to select.
+    if (selectionTool !== 'pan') setMagnifierPos(null);
+  }, [selectionTool]);
+  const [hitRadius, setHitRadius] = useState(6);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdjustHelp, setShowAdjustHelp] = useState(false);
+  const [targetGroupId, setTargetGroupId] = useState('');
+  const [selectedLabels, setSelectedLabels] = useState<Set<number>>(() => new Set());
+  const [hoveredLabel, setHoveredLabel] = useState<number | null>(null);
+  const [detailVersion, setDetailVersion] = useState(0);
+  const drawingRef = useRef(false);
+  /** Raw pixels selected by the detail brush or the unassigned-pixel wand. */
+  const detailMaskRef = useRef<Uint8Array | null>(null);
+
+  useEffect(() => {
+    detailMaskRef.current = sourceDimensions
+      ? new Uint8Array(sourceDimensions.w * sourceDimensions.h)
+      : null;
+  }, [sourceDimensions]);
+
+  // A feature chosen in the left bar becomes the current raw-pixel selection.
+  useEffect(() => {
+    const mask = detailMaskRef.current;
+    if (!featureSelection || !mask) return;
+    mask.fill(0);
+    const width = sourceDimensions?.w ?? 0;
+    for (const span of featureSelection.spans) {
+      for (let x = span.x0; x <= span.x1; x++) {
+        const index = span.y * width + x;
+        if (index >= 0 && index < mask.length) mask[index] = 1;
+      }
+    }
+    setSelectedLabels(new Set());
+    setDetailVersion((version) => version + 1);
+  }, [featureSelection, sourceDimensions]);
+
+  useEffect(() => {
+    if (!targetGroupId && colorGroups.length > 0) setTargetGroupId(colorGroups[0].id);
+    if (targetGroupId && !colorGroups.some((group) => group.id === targetGroupId)) {
+      setTargetGroupId(colorGroups[0]?.id ?? '');
+    }
+  }, [colorGroups, targetGroupId]);
+
+  // All selection state belongs to the current image, not the component
+  // lifetime. Without this, labels from the previous image indexed into the
+  // new region array and a paint tool stayed active for SVG (where it was
+  // impossible to switch back to select).
+  useEffect(() => {
+    setSelectedLabels(new Set());
+    setHoveredLabel(null);
+    setSelectionTool('select');
+    setMagnifierPos(null);
+    detailMaskRef.current?.fill(0);
+    setDetailVersion((version) => version + 1);
+  }, [image, resetToken]);
+
+  const clientToSource = useCallback((clientX: number, clientY: number) => {
+    const container = containerRef.current;
+    const dims = sourceDimensions;
+    if (!container || !dims || dims.w <= 0 || dims.h <= 0) return null;
+    const rect = container.getBoundingClientRect();
+    const scale = Math.min(rect.width / dims.w, rect.height / dims.h);
+    const offsetX = (rect.width - dims.w * scale) / 2;
+    const offsetY = (rect.height - dims.h * scale) / 2;
+    const x = Math.floor((clientX - rect.left - offsetX) / scale);
+    const y = Math.floor((clientY - rect.top - offsetY) / scale);
+    if (x < 0 || y < 0 || x >= dims.w || y >= dims.h) return null;
+    return { x, y };
+  }, [sourceDimensions]);
+
+  const labelAt = useCallback((point: { x: number; y: number } | null): number => {
+    const map = regionLabelMap;
+    const dims = sourceDimensions;
+    if (!map || !dims || !point) return 0;
+    const index = point.y * dims.w + point.x;
+    return index >= 0 && index < map.length ? map[index] : 0;
+  }, [regionLabelMap, sourceDimensions]);
+
+  const addLabels = useCallback((labels: Iterable<number>, remove = false) => {
+    setSelectedLabels((previous) => {
+      let next = previous;
+      for (const label of labels) {
+        if (label <= 0) continue;
+        if (next === previous) next = new Set(previous);
+        if (remove) next.delete(label);
+        else next.add(label);
+      }
+      return next;
+    });
+  }, []);
+
+  /** Collect whole regions whose pixels fall within a rough brush stroke. */
+  const collectLabelsNear = useCallback((point: { x: number; y: number }) => {
+    const found = new Set<number>();
+    const map = regionLabelMap;
+    const dims = sourceDimensions;
+    if (!map || !dims) return found;
+    const radius = Math.max(2, hitRadius);
+    for (let dy = -radius; dy <= radius; dy += 2) {
+      const y = point.y + dy;
+      if (y < 0 || y >= dims.h) continue;
+      for (let dx = -radius; dx <= radius; dx += 2) {
+        if (dx * dx + dy * dy > radius * radius) continue;
+        const x = point.x + dx;
+        if (x < 0 || x >= dims.w) continue;
+        const label = map[y * dims.w + x];
+        if (label > 0) found.add(label);
+      }
+    }
+    return found;
+  }, [hitRadius, regionLabelMap, sourceDimensions]);
+
+  /** Detail brush: paint raw pixels, including pixels outside every region. */
+  const paintDetail = useCallback((point: { x: number; y: number }, erase: boolean) => {
+    const mask = detailMaskRef.current;
+    const dims = sourceDimensions;
+    if (!mask || !dims) return;
+    const radius = Math.max(1, hitRadius);
+    for (let dy = -radius; dy <= radius; dy++) {
+      const y = point.y + dy;
+      if (y < 0 || y >= dims.h) continue;
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > radius * radius) continue;
+        const x = point.x + dx;
+        if (x < 0 || x >= dims.w) continue;
+        mask[y * dims.w + x] = erase ? 0 : 1;
+      }
+    }
+    setDetailVersion((version) => version + 1);
+  }, [hitRadius, sourceDimensions]);
+
+  /**
+   * Magic wand for leftover pixels: flood-fill across pixels that belong to
+   * no region and are within the colour tolerance of the clicked pixel.
+   */
+  const collectUnassigned = useCallback((point: { x: number; y: number }) => {
+    const mask = detailMaskRef.current;
+    const map = regionLabelMap;
+    const pixels = sourceData;
+    const dims = sourceDimensions;
+    if (!mask || !map || !pixels || !dims) return;
+    const seed = point.y * dims.w + point.x;
+    if (map[seed] !== 0) return;
+
+    const seedOffset = seed * 4;
+    const sr = pixels[seedOffset], sg = pixels[seedOffset + 1], sb = pixels[seedOffset + 2];
+    const maxDistance = hitRadius * hitRadius * 40;
+    const visited = new Uint8Array(map.length);
+    const queue = new Int32Array(Math.min(map.length, 250_000));
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = seed;
+    visited[seed] = 1;
+
+    const push = (index: number) => {
+      if (tail >= queue.length || visited[index] || map[index] !== 0) return;
+      visited[index] = 1;
+      queue[tail++] = index;
+    };
+
+    while (head < tail) {
+      const index = queue[head++];
+      const offset = index * 4;
+      if (perceptualDistSq(sr, sg, sb, pixels[offset], pixels[offset + 1], pixels[offset + 2]) > maxDistance) continue;
+      mask[index] = 1;
+      const x = index % dims.w;
+      const y = (index / dims.w) | 0;
+      if (x > 0) push(index - 1);
+      if (x < dims.w - 1) push(index + 1);
+      if (y > 0) push(index - dims.w);
+      if (y < dims.h - 1) push(index + dims.w);
+    }
+    setDetailVersion((version) => version + 1);
+  }, [hitRadius, regionLabelMap, sourceData, sourceDimensions]);
+
+  const selectRegionByOrdinal = useCallback((ordinal: number, toggle: boolean) => {
+    if (ordinal <= 0) return;
+    setSelectedLabels((previous) => {
+      if (!toggle) return new Set([ordinal]);
+      const next = new Set(previous);
+      if (next.has(ordinal)) next.delete(ordinal);
+      else next.add(ordinal);
+      return next;
+    });
+  }, []);
+
+  const selectByColour = useCallback((hex: string) => {
+    const rgb = hexToRgb(hex);
+    const map = regionLabelMap;
+    const pixels = sourceData;
+    if (!rgb || !map || !pixels) return;
+    const key = rgbaKey(rgb.r, rgb.g, rgb.b, 255);
+    const found = new Set<number>();
+    for (let i = 0; i < pixels.length; i++) {
+      if (pixels[i] === key && map[i] > 0) found.add(map[i]);
+    }
+    setSelectedLabels(found);
+  }, [regionLabelMap, sourceData]);
+
+  const regionByLabel = useMemo(
+    () => new Map(regions.map((region, index) => [region.label ?? index + 1, region])),
+    [regions]
+  );
+  const regionOptions = useMemo(() => {
+    if (regions.length <= 1000) return regions;
+    return [...regions].sort((a, b) => b.pixelCount - a.pixelCount).slice(0, 1000);
+  }, [regions]);
+
+  const selectSimilar = useCallback(() => {
+    const groupIds = new Set(
+      [...selectedLabels].map((label) => regionByLabel.get(label)?.colorGroupId).filter(Boolean)
+    );
+    if (groupIds.size === 0) return;
+    const next = new Set<number>();
+    for (const [label, region] of regionByLabel) {
+      if (groupIds.has(region.colorGroupId)) next.add(label);
+    }
+    setSelectedLabels(next);
+  }, [regionByLabel, selectedLabels]);
+
+  const selectedRegions = useMemo(
+    () => [...selectedLabels].map((label) => regionByLabel.get(label)).filter((region): region is PixelRegion => Boolean(region)),
+    [selectedLabels, regionByLabel]
+  );
+  const detailMask = detailMaskRef.current;
+  const detailPixelCount = useMemo(() => {
+    if (!detailMask) return 0;
+    let count = 0;
+    for (let i = 0; i < detailMask.length; i++) {
+      if (!detailMask[i]) continue;
+      const label = regionLabelMap?.[i] ?? 0;
+      if (label > 0 && selectedLabels.has(label)) continue;
+      count++;
+    }
+    return count;
+    // detailVersion is the invalidation signal for the mutable mask.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailVersion, detailMask, regionLabelMap, selectedLabels]);
+  const selectionCount = selectedRegions.reduce((sum, region) => sum + region.pixelCount, 0) + detailPixelCount;
+  const hoveredRegion = hoveredLabel && hoveredLabel > 0 ? regionByLabel.get(hoveredLabel) : undefined;
+  const hoveredFeature = hoveredFeatureId
+    ? features.find((feature) => feature.id === hoveredFeatureId)
+    : undefined;
+
+  const sampleSelectionColors = useCallback((spans: RleSpan[]): ColorInstance[] => {
+    const pixels = sourceData;
+    const dims = sourceDimensions;
+    if (!pixels || !dims) return [];
+    const visited = new Uint8Array(dims.w * dims.h);
+    // packed colour -> { count, first pixel index } (the index is needed to
+    // read the actual RGB bytes; the packed value itself is not an offset).
+    const counts = new Map<number, { count: number; index: number }>();
+    for (const span of spans) {
+      for (let x = span.x0; x <= span.x1; x++) {
+        const index = span.y * dims.w + x;
+        if (index < 0 || index >= visited.length || visited[index]) continue;
+        visited[index] = 1;
+        const key = pixels[index];
+        const existing = counts.get(key);
+        if (existing) existing.count++;
+        else counts.set(key, { count: 1, index });
+      }
+    }
+    const bytes = new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+    return [...counts.entries()]
+      .sort((a, b) => b[1].count - a[1].count)
+      .slice(0, 24)
+      .map(([, { count, index }]) => {
+        const offset = index * 4;
+        const r = bytes[offset], g = bytes[offset + 1], b = bytes[offset + 2];
+        return { hex: rgbToHex(r, g, b), rgb: { r, g, b }, count };
+      });
+  }, [sourceData, sourceDimensions]);
+
+  const buildSelection = useCallback((): ShapeSelection | null => {
+    const dims = sourceDimensions;
+    if (selectionCount === 0 || !dims) return null;
+    const spans = selectedRegions.flatMap((region) => region.spans);
+
+    if (detailMask) {
+      for (let y = 0; y < dims.h; y++) {
+        const row = y * dims.w;
+        let x = 0;
+        while (x < dims.w) {
+          if (!detailMask[row + x]) { x++; continue; }
+          const x0 = x;
+          while (x < dims.w && detailMask[row + x]) x++;
+          spans.push({ y, x0, x1: x - 1 });
+        }
+      }
+    }
+
+    const seen = new Set<string>();
+    const unique = spans
+      .filter((span) => {
+        const key = `${span.y}:${span.x0}:${span.x1}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) => a.y - b.y || a.x0 - b.x0);
+
+    return {
+      spans: unique,
+      pixelCount: selectionCount,
+      sourceWidth: dims.w,
+      sourceHeight: dims.h,
+      sourceRegionIds: selectedRegions.map((region) => region.id),
+      samples: sampleSelectionColors(unique),
+    };
+  }, [detailMask, sampleSelectionColors, selectedRegions, selectionCount, sourceDimensions]);
+
+  const clearSelection = () => {
+    setSelectedLabels(new Set());
+    if (detailMaskRef.current) detailMaskRef.current.fill(0);
+    setDetailVersion((version) => version + 1);
+  };
+
+  const commitSelection = (action: 'assign' | 'new') => {
+    const selection = buildSelection();
+    if (!selection || !targetGroupId) return;
+    onCommitSelection(selection, action, targetGroupId);
+    clearSelection();
+  };
+
+  const handlePointerDown = (event: React.PointerEvent) => {
+    if (selectionTool === 'pan' || activeTab !== 'original' || isSvg) return;
+    const point = clientToSource(event.clientX, event.clientY);
+    if (!point) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    drawingRef.current = true;
+    if (selectionTool === 'select') {
+      selectRegionByOrdinal(labelAt(point), event.shiftKey || event.altKey);
+    } else if (selectionTool === 'brush') {
+      addLabels(collectLabelsNear(point));
+    } else if (selectionTool === 'detail') {
+      paintDetail(point, false);
+    } else if (selectionTool === 'unassigned') {
+      collectUnassigned(point);
+    } else if (selectionTool === 'eraser') {
+      addLabels(collectLabelsNear(point), true);
+      paintDetail(point, true);
+    }
+  };
+
+  const handlePointerMove = (event: React.PointerEvent) => {
+    if (selectionTool === 'pan' || activeTab !== 'original' || isSvg) return;
+    const point = clientToSource(event.clientX, event.clientY);
+    setHoveredLabel(point ? labelAt(point) : null);
+    if (!drawingRef.current || !point) return;
+    if (selectionTool === 'brush') addLabels(collectLabelsNear(point));
+    else if (selectionTool === 'detail') paintDetail(point, false);
+    else if (selectionTool === 'unassigned') collectUnassigned(point);
+    else if (selectionTool === 'eraser') {
+      addLabels(collectLabelsNear(point), true);
+      paintDetail(point, true);
+    }
+  };
+
+  const handlePointerUp = (event: React.PointerEvent) => {
+    drawingRef.current = false;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const isHighlightActive = (hoveredColor || hoveredGroupId || mobileViewTarget) && activeTab === 'original' && !isSvg;
+  const isSelectionActive = selectionTool !== 'pan' && activeTab === 'original' && !isSvg;
 
   return (
     <div className="flex flex-col gap-control md:gap-1.5 w-full h-auto md:h-full min-h-0">
@@ -389,9 +800,226 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
         </div>
       </div>
 
+      {image && !isSvg && (
+        <div
+          className={`flex flex-col gap-1.5 px-1 py-1 md:py-1.5 border-b border-ink/5 transition-opacity ${activeTab === 'processed' ? 'opacity-40 pointer-events-none' : ''}`}
+          data-testid="selection-toolbar"
+          data-selection-tool={selectionTool}
+        >
+          <div className="flex flex-wrap items-center gap-1 md:gap-2">
+            <span className="text-2xs font-bold uppercase tracking-widest text-slate-400">Parts</span>
+            <button
+              data-testid="adjust-help-toggle"
+              aria-label="How parts work"
+              title="How parts work"
+              onClick={() => setShowAdjustHelp((value) => !value)}
+              className={`w-6 h-6 rounded-full border text-2xs font-bold ${showAdjustHelp ? 'bg-ink text-white border-ink' : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'}`}
+            >
+              ?
+            </button>
+            <div className="flex bg-panel p-0.5 rounded-lg gap-0.5">
+              {([
+                ['select', 'Click a whole detected part', 'fa-hand-pointer'],
+                ['pan', 'Move / inspect', 'fa-arrows-up-down-left-right'],
+              ] as const).map(([value, label, icon]) => (
+                <button
+                  key={value}
+                  data-testid={`selection-tool-${value}`}
+                  title={label}
+                  aria-label={label}
+                  aria-pressed={selectionTool === value}
+                  onClick={() => {
+                    setSelectionTool(value);
+                    if (value !== 'pan') setMagnifierPos(null);
+                  }}
+                  className={`px-2 py-1.5 rounded-md text-xs transition-all ${selectionTool === value ? 'bg-white text-ink shadow-sm' : 'text-slate-500 hover:bg-black/5'}`}
+                >
+                  <i className={`fa-solid ${icon}`}></i>
+                </button>
+              ))}
+            </div>
+            <button
+              data-testid="selection-advanced-toggle"
+              aria-expanded={showAdvanced}
+              onClick={() => {
+                const next = !showAdvanced;
+                setShowAdvanced(next);
+                if (!next && selectionTool !== 'select' && selectionTool !== 'pan') {
+                  setSelectionTool('select');
+                }
+              }}
+              className={`px-2 py-1.5 rounded-lg border text-2xs font-bold uppercase tracking-widest transition-all ${showAdvanced ? 'bg-ink text-white border-ink' : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'}`}
+            >
+              <i className="fa-solid fa-sliders mr-1"></i>
+              Correct
+            </button>
+
+            {selectionCount === 0 && (
+              <span className="text-2xs text-slate-400 leading-tight">
+                Click a part to select it. Shift-click adds more.
+              </span>
+            )}
+
+            {selectionCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1 md:gap-1.5 md:ml-auto">
+                <span data-testid="selection-count" className="font-mono text-2xs text-accent font-bold">
+                  {selectionCount.toLocaleString()} px · {selectedRegions.length} {selectedRegions.length === 1 ? 'part' : 'parts'}
+                </span>
+                <button
+                  data-testid="selection-similar"
+                  onClick={selectSimilar}
+                  title="Add every part in the same colour group"
+                  className="px-2 py-1.5 rounded-lg border border-slate-200 text-slate-600 text-2xs font-bold uppercase tracking-widest hover:bg-black/5"
+                >
+                  Similar
+                </button>
+                <select
+                  data-testid="selection-group"
+                  aria-label="Target group for selection"
+                  value={targetGroupId}
+                  onChange={(event) => setTargetGroupId(event.target.value)}
+                  className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[190px]"
+                >
+                  {colorGroups.map((group) => (
+                    <option key={group.id} value={group.id}>
+                      {group.id.replace(/^group-/, '#')} · {group.featureIds?.length ?? 0} part{(group.featureIds?.length ?? 0) === 1 ? '' : 's'}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  data-testid="selection-assign"
+                  onClick={() => commitSelection('assign')}
+                  disabled={!targetGroupId}
+                  className="px-3 py-1.5 rounded-lg bg-ink text-white text-2xs font-bold uppercase tracking-widest disabled:opacity-30"
+                >
+                  Assign
+                </button>
+                <button
+                  data-testid="selection-new-group"
+                  onClick={() => commitSelection('new')}
+                  className="px-3 py-1.5 rounded-lg bg-accent text-white text-2xs font-bold uppercase tracking-widest"
+                >
+                  New group
+                </button>
+                <button
+                  data-testid="selection-clear"
+                  onClick={clearSelection}
+                  className="px-2 py-1.5 rounded-lg text-slate-500 text-2xs font-bold uppercase tracking-widest hover:bg-black/5"
+                >
+                  <i className="fa-solid fa-xmark"></i>
+                </button>
+              </div>
+            )}
+
+            {hoveredRegion && selectionTool !== 'pan' && (
+              <span data-testid="hovered-region" className="font-mono text-2xs text-slate-500">
+                Hover: {hoveredRegion.id.startsWith('region-feature-') ? `Part ${hoveredRegion.id.slice('region-feature-'.length)}` : 'Custom part'} · {hoveredRegion.pixelCount.toLocaleString()} px
+              </span>
+            )}
+          </div>
+
+          {showAdvanced && (
+            <div
+              data-testid="selection-advanced"
+              className="flex flex-wrap items-center gap-1 md:gap-2 rounded-lg bg-panel/60 p-1.5"
+            >
+              <div className="flex bg-white p-0.5 rounded-lg gap-0.5">
+                {([
+                  ['brush', 'Brush over parts', 'fa-paintbrush'],
+                  ['detail', 'Paint individual pixels (including unassigned ones)', 'fa-pen'],
+                  ['unassigned', 'Select unassigned pixels under cursor', 'fa-wand-magic-sparkles'],
+                  ['eraser', 'Erase from selection', 'fa-eraser'],
+                ] as const).map(([value, label, icon]) => (
+                  <button
+                    key={value}
+                    data-testid={`selection-tool-${value}`}
+                    title={label}
+                    aria-label={label}
+                    aria-pressed={selectionTool === value}
+                    onClick={() => {
+                      setSelectionTool(value);
+                      setMagnifierPos(null);
+                    }}
+                    className={`px-2 py-1.5 rounded-md text-xs transition-all ${selectionTool === value ? 'bg-ink text-white shadow-sm' : 'text-slate-500 hover:bg-black/5'}`}
+                  >
+                    <i className={`fa-solid ${icon}`}></i>
+                  </button>
+                ))}
+              </div>
+              <label
+                className="flex items-center gap-1 text-2xs font-bold uppercase tracking-wide text-slate-500"
+                title={selectionTool === 'unassigned'
+                  ? 'How similar a leftover pixel must be to the clicked one for the wand to spread.'
+                  : selectionTool === 'detail'
+                    ? 'Radius of the pixel brush.'
+                    : 'How far a stroke reaches to find a part.'}
+              >
+                {selectionTool === 'unassigned' ? 'Colour match'
+                  : selectionTool === 'detail' ? 'Brush size'
+                    : 'Hit radius'}
+                <input
+                  data-testid="brush-size"
+                  type="number"
+                  min={2}
+                  max={32}
+                  value={hitRadius}
+                  onChange={(event) => setHitRadius(Math.max(2, Math.min(32, Number(event.target.value) || 2)))}
+                  className="w-12 border border-slate-200 rounded-md text-center py-1 text-xs"
+                />
+              </label>
+              <span data-testid="tolerance-hint" className="hidden md:inline text-2xs text-slate-400 max-w-[190px] leading-tight">
+                {selectionTool === 'unassigned'
+                  ? 'Higher = spreads through more varied texture'
+                  : selectionTool === 'detail'
+                    ? 'Bigger circle of raw pixels per stroke'
+                    : 'Bigger = easier to catch thin parts'}
+              </span>
+              {regions.length > 0 && (
+                <select
+                  data-testid="region-picker"
+                  aria-label="Select a detected part"
+                  defaultValue=""
+                  onChange={(event) => {
+                    const region = regions.find((candidate) => candidate.id === event.target.value);
+                    const index = region ? regions.indexOf(region) : -1;
+                    if (index >= 0) selectRegionByOrdinal(region!.label ?? index + 1, false);
+                  }}
+                  className="border border-slate-200 rounded-md py-1 px-2 text-xs max-w-[220px]"
+                >
+                  <option value="">{regions.length} parts — go to…</option>
+                  {regionOptions.map((region) => (
+                    <option key={region.id} value={region.id}>
+                      {region.id.replace(/^region-/, '')} · {region.colorGroupId.replace(/^group-/, '#')} · {region.pixelCount}px
+                    </option>
+                  ))}
+                  {regionOptions.length < regions.length && (
+                    <option value="" disabled>… {regions.length - regionOptions.length} more (sorted by size)</option>
+                  )}
+                </select>
+              )}
+              <span className="text-2xs text-slate-400 leading-tight">
+                Only needed when auto-detection misses a part.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+
+      {showAdjustHelp && (
+        <div data-testid="adjust-help" className="mx-1 mb-2 p-3 rounded-xl border border-slate-200 bg-white text-2xs text-slate-600 leading-relaxed shadow-sm">
+          <p className="font-bold uppercase tracking-widest text-ink mb-1">How parts work</p>
+          <ol className="list-decimal pl-4 space-y-1">
+            <li><b>Click a part</b> on the image. A whole detected area such as the hair, face or a shirt is selected. <b>Shift-click</b> adds more parts.</li>
+            <li><b>New group</b> gives the selected parts their own colour; or choose a group and press <b>Assign</b> to merge them into it.</li>
+            <li><b>Similar</b> adds every part that shares the colour group. Press <b>Apply</b> when done.</li>
+          </ol>
+          <p className="mt-1.5 text-slate-500">Open <b>Correct</b> only when auto-detection missed something: brush, detail, unassigned and eraser edit the selection by hand.</p>
+        </div>
+      )}
+
       <div
         ref={parentRef}
-        className="relative flex-1 min-h-[150px] md:min-h-[400px] overflow-y-auto md:overflow-hidden group flex p-0 md:p-4 mb-16 bg-dots"
+        className="relative flex-1 min-h-[150px] md:min-h-[400px] overflow-y-auto md:overflow-hidden group flex p-0 md:p-4 bg-dots"
       >
         {!image ? (
           <div className="absolute inset-0 flex flex-col items-center justify-center opacity-10">
@@ -405,15 +1033,25 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               className="relative shadow-sm transition-all duration-75 ease-linear m-auto"
               style={{
                 width: layoutDims?.width,
-                height: layoutDims?.height
+                height: layoutDims?.height,
+                cursor: isSelectionActive ? 'crosshair' : undefined,
+                touchAction: isSelectionActive ? 'none' : undefined,
               }}
               onMouseMove={handleMouseMove}
               onMouseLeave={handleMouseLeave}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
             >
               {/* Layer 1: Base Canvas (Visible) */}
               <canvas
                 ref={canvasRef}
-                onClick={() => magnifierPos && setMagnifierPos(p => p ? { ...p, locked: !p.locked } : null)}
+                data-testid="image-canvas"
+                onClick={() => {
+                  if (selectionTool !== 'pan') return;
+                  if (magnifierPos) setMagnifierPos((p) => p ? { ...p, locked: !p.locked } : null);
+                }}
                 className={`w-full h-full object-contain ${activeTab === 'original' && !isSvg ? 'block' : 'hidden'} cursor-crosshair relative z-0`}
               />
 
@@ -421,7 +1059,10 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               {image && isSvg && activeTab === 'original' && (
                 <img
                   src={image}
-                  onClick={() => magnifierPos && setMagnifierPos(p => p ? { ...p, locked: !p.locked } : null)}
+                  onClick={() => {
+                  if (selectionTool !== 'pan') return;
+                  if (magnifierPos) setMagnifierPos((p) => p ? { ...p, locked: !p.locked } : null);
+                }}
                   alt="Original"
                   className="w-full h-full object-contain cursor-crosshair relative z-0"
                 />
@@ -429,7 +1070,10 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
               {processedImage && activeTab === 'processed' && (
                 <img
                   src={processedImage}
-                  onClick={() => magnifierPos && setMagnifierPos(p => p ? { ...p, locked: !p.locked } : null)}
+                  onClick={() => {
+                  if (selectionTool !== 'pan') return;
+                  if (magnifierPos) setMagnifierPos((p) => p ? { ...p, locked: !p.locked } : null);
+                }}
                   alt="Cleaned"
                   className="w-full h-full object-contain cursor-crosshair relative z-0"
                 />
@@ -446,6 +1090,19 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                   hoveredGroupId={hoveredGroupId}
                   colorGroups={colorGroups}
                   mobileViewTarget={mobileViewTarget}
+                />
+              )}
+
+              {/* Layer 2b: Structure-aware selection overlay */}
+              {sourceDimensions && (selectionCount > 0 || hoveredRegion || hoveredFeature) && (
+                <SelectionOverlay
+                  regions={selectedRegions}
+                  hoveredRegion={hoveredRegion}
+                  hoveredFeature={hoveredFeature}
+                  detailMask={detailMask}
+                  detailVersion={detailVersion}
+                  width={sourceDimensions.w}
+                  height={sourceDimensions.h}
                 />
               )}
 
@@ -482,6 +1139,7 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
 
             {magnifierPos && magnifierCoords && (
               <div
+                data-testid="magnifier"
                 className={`pointer-events-auto border-4 border-white rounded-full shadow-2xl overflow-hidden bg-white transition-all ${magnifierPos.locked ? 'ring-4 ring-accent scale-105' : ''}`}
                 style={{
                   position: 'fixed',
@@ -528,6 +1186,17 @@ export const ImageWorkspace: React.FC<ImageWorkspaceProps> = ({
                       >
                         <i className="fa-solid fa-plus-circle text-lg"></i>
                       </button>
+                      {activeTab === 'original' && !isSvg && (
+                        <button
+                          data-testid="magnifier-select-color"
+                          onClick={(e: React.MouseEvent) => { e.stopPropagation(); selectByColour(magnifierPos.hex); }}
+                          className="ml-1 text-sky-600 hover:opacity-70 transition-opacity"
+                          title="Select all pixels of this colour"
+                          aria-label="Select all pixels of this colour"
+                        >
+                          <i className="fa-solid fa-object-group text-lg"></i>
+                        </button>
+                      )}
                     </div>
                   </>
                 )}
@@ -692,6 +1361,76 @@ const HighlightOverlay: React.FC<HighlightOverlayProps> = ({
         </div>
       )}
     </>
+  );
+};
+
+interface SelectionOverlayProps {
+  regions: PixelRegion[];
+  hoveredRegion?: PixelRegion;
+  hoveredFeature?: ImageFeature;
+  detailMask: Uint8Array | null;
+  detailVersion: number;
+  width: number;
+  height: number;
+}
+
+const SelectionOverlay: React.FC<SelectionOverlayProps> = ({ regions, hoveredRegion, hoveredFeature, detailMask, detailVersion, width, height }) => {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, width, height);
+
+    const paint = (region: PixelRegion | undefined, color: string) => {
+      if (!region) return;
+      ctx.fillStyle = color;
+      let drawn = 0;
+      for (const span of region.spans) {
+        if (drawn++ > 20000) break;
+        ctx.fillRect(span.x0, span.y, span.x1 - span.x0 + 1, 1);
+      }
+    };
+
+    // Hover is drawn first so a selected shape keeps the stronger highlight.
+    paint(hoveredRegion, 'rgba(34, 211, 238, 0.18)');
+    if (hoveredFeature) {
+      ctx.fillStyle = 'rgba(255, 220, 80, 0.35)';
+      let drawn = 0;
+      for (const span of hoveredFeature.spans) {
+        if (drawn++ > 20000) break;
+        ctx.fillRect(span.x0, span.y, span.x1 - span.x0 + 1, 1);
+      }
+    }
+    for (const region of regions) paint(region, 'rgba(34, 211, 238, 0.43)');
+
+    if (detailMask) {
+      ctx.fillStyle = 'rgba(255, 190, 30, 0.59)';
+      for (let y = 0; y < height; y++) {
+        const row = y * width;
+        let x = 0;
+        while (x < width) {
+          if (!detailMask[row + x]) { x++; continue; }
+          const x0 = x;
+          while (x < width && detailMask[row + x]) x++;
+          ctx.fillRect(x0, y, x - x0, 1);
+        }
+      }
+    }
+  }, [regions, hoveredRegion, hoveredFeature, detailMask, width, height, detailVersion]);
+
+  return (
+    <canvas
+      data-testid="selection-overlay"
+      ref={canvasRef}
+      className="absolute inset-0 w-full h-full object-contain pointer-events-none z-30"
+    />
   );
 };
 

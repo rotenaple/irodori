@@ -35,6 +35,7 @@ function baseState(): GroupState {
       group('a', [colors[0], colors[1]]),
       group('b', [colors[2]]),
     ],
+    regions: [],
     manualLayerIds: ['manual-1'],
     selectedInGroup: {
       a: colors[0].hex,

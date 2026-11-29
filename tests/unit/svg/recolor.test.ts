@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildRecolorPlan, type RecolorPlan } from '../../../utils/recolorPlan';
 import { recolorSvg } from '../../../utils/svgRecolor';
+import { hexToHsl } from '../../../utils/colorUtils';
 import type { ColorGroup, PaletteColor, TintSettings } from '../../../types';
 
 function planFromTargets(targets: Record<string, string>): RecolorPlan {
@@ -150,8 +151,10 @@ describe('SVG recolor', () => {
     const b = doc.getElementById('b')!.getAttribute('fill')!;
 
     expect(a).not.toBe(b);
-    expect(a).toBe('#00ff00'); // red: source hue 0, target 120
-    expect(b).toBe('#ff0000'); // blue: hue offset -120, target 120 -> 0
+    // Oklab tinting preserves lightness: pure red becomes a darker green than
+    // #00ff00, and blue (offset hue) becomes a red with matching lightness.
+    expect(hexToHsl(a)!.h).toBeCloseTo(120, -1);
+    expect(hexToHsl(b)!.h).toBeCloseTo(0, -1);
   });
 
   it('sanitizes scripts, event handlers, and external references', () => {

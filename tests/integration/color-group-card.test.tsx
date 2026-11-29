@@ -32,6 +32,9 @@ function makeActions(): ColorGroupCardActions {
     onEditTarget: vi.fn(),
     onMergeGroups: vi.fn(),
     onMoveColor: vi.fn(),
+    onMoveFeature: vi.fn(),
+    onSelectFeature: vi.fn(),
+    onHoverFeature: vi.fn(),
     onRemoveManualLayer: vi.fn(),
     onMobileViewToggle: vi.fn(),
     onOpenTint: vi.fn(),
@@ -57,6 +60,8 @@ function Harness({ actions }: { actions: ColorGroupCardActions }) {
       colorOverrides={{}}
       tintOverrides={{}}
       colorGroups={[groupA, groupB]}
+      features={[]}
+      image={null}
       supergroups={[]}
       totalSamples={20}
       subcolorLimit={16}
